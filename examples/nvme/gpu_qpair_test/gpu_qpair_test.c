@@ -195,6 +195,28 @@ int comp(const void *a, const void *b) {
 }
 
 static void
+cmp_read_complete(void *arg, const struct spdk_nvme_cpl *completion)
+{
+	int *state = arg;
+	*state = spdk_nvme_cpl_is_error(completion) ? 2 : 1;
+}
+
+static int
+spdk_read_blocks(struct ns_entry *ns_entry, void *buf, uint64_t lba, uint32_t nblocks)
+{
+	int state = 0;
+	int rc = spdk_nvme_ns_cmd_read(ns_entry->ns, ns_entry->qpair, buf, lba, nblocks,
+				       cmp_read_complete, &state, 0);
+	if (rc != 0) {
+		return rc;
+	}
+	while (state == 0) {
+		spdk_nvme_qpair_process_completions(ns_entry->qpair, 0);
+	}
+	return state == 1 ? 0 : -1;
+}
+
+static void
 hello_world(void)
 {
 	struct ns_entry			*ns_entry;
@@ -416,12 +438,50 @@ hello_world(void)
 			else printf("FAIL\n");
 			//check if there are no blocks to copy over
 			error_message = gpu_read_one_host(&q, 1, gpu_buf_phys, 0, &dummy, SPDK_NVME_OPC_READ, nsid, 0);
-			if(error_message == driverError)	printf("PASS\n");
-			else	printf("FAIL\n");
+			if(error_message == driverError)	
+				printf("PASS\n");
+			else	
+				printf("FAIL\n");
+			//check if the opc == SPDK_NVME_OPC_READ
 			error_message = gpu_read_one_host(&q, 1, gpu_buf_phys, 0, &dummy, SPDK_NVME_OPC_COMPARE, nsid, 1);
-			if(error_message == driverError)	printf("PASS\n");
-			else	printf("FAIL\n");
+			if(error_message == driverError)	
+				printf("PASS\n");
+			else	
+				printf("FAIL\n");
+			error_message = gpu_read_one_host(&q, 1, gpu_buf_phys, nsectors-1, &dummy, SPDK_NVME_OPC_READ, nsid, 2);
+			if(error_message == outOfRangeError)
+				printf("PASS\n");
+			else 
+				printf("FAIL\n");
 
+			error_message = gpu_read_one_host(&q, 1, gpu_buf_phys, nsectors-2, &dummy, SPDK_NVME_OPC_READ, nsid, 2);
+			if(error_message == success)
+				printf("PASS\n");
+			else 
+				printf("FAIL\n");
+			printf("----------------------------------------------------\n");
+			
+			//4kb test with nblocks = block_count/sectors
+			uint32_t nblocks4kb = 4096U/spdk_nvme_ns_get_sector_size(ns_entry->ns);
+			void *spdkbuff4kb = spdk_zmalloc(0x1000, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
+
+			//poison the buffers whatever that means
+			memset(gpu_buf, 0x44, 0x1000);
+			memset(spdkbuff4kb, 0x55, 0x1000);
+			int completionflag = 0;
+			error_message = gpu_read_one_host(&q, 1, gpu_buf_phys, 0, &dummy, SPDK_NVME_OPC_READ, nsid, nblocks4kb);
+			if(error_message != success)
+				printf("%d\n", error_message);
+			if(error_message == success){
+				completionflag = spdk_read_blocks(ns_entry, spdkbuff4kb, 0, nblocks4kb);
+				if(memcmp(gpu_buf, spdkbuff4kb, 4096) == 0 && completionflag == 0){
+					printf("PASS\n");
+				}
+				else
+					printf("FAIL\n");
+			}
+			spdk_free(spdkbuff4kb);
+			printf("----------------------------------------------------\n");
 
 			qsort(elapsed_arr+10, 600-10, sizeof(double), comp);
 			double *s = elapsed_arr+10;
@@ -431,6 +491,7 @@ hello_world(void)
 			double min = s[0];
 
 			printf("cnt = %d, fastest = %0.2lfmicrosec, median = %.2lfmicrosec, 99th%% = %.2lf\n", cnt, min, median, p99);
+			
 		}
 		memset((void *)q.cpl, 0, q.size * sizeof(q.cpl[0]));   /* [4] NEW: clear the whole CQ */
 

@@ -9,14 +9,14 @@ __device__ void build_read_cmd(struct spdk_nvme_cmd *c, uint16_t cid,
                                uint64_t prp1, uint64_t lba, uint16_t opc, uint32_t nsid, uint32_t nblock)
 {
 	
-        memset(c, 0, sizeof(*c));          /* start from all zeros, so no stale fields */
-        c->cid = cid;                   /* the command ID */        
-        c->dptr.prp.prp1 = prp1;        /* the buffer's bus address */
-        c->cdw10 = (uint32_t)lba;	/* low 32 bits of the LBA */
-        c->cdw11 = (uint32_t)(lba>>32); /* high 32 bits of the LBA */
+        memset(c, 0, sizeof(*c));          	/* start from all zeros, so no stale fields */
+        c->cid = cid;                   	/* the command ID */        
+        c->dptr.prp.prp1 = prp1;        	/* the buffer's bus address */
+        c->cdw10 = (uint32_t)lba;		/* low 32 bits of the LBA */
+        c->cdw11 = (uint32_t)(lba>>32); 	/* high 32 bits of the LBA */
         c->cdw12 = nblock-1;			/* number of blocks minus 1 */
-	c->opc = opc;    		/* the opcode, 0x02 */
-        c->nsid = nsid;                 /* the namespace */
+	c->opc = opc;    			/* the opcode, 0x02 */
+        c->nsid = nsid;                 	/* the namespace */
 }
 
 __global__ void gpu_read_one(struct gpu_qpair q, uint16_t cid, uint64_t prp1, uint64_t lba, 
@@ -132,6 +132,10 @@ extern "C" int gpu_read_one_host(struct gpu_qpair *q, uint64_t cid, uint64_t prp
 	}
 	if(lba>=q->ns){
 		printf("out of bounds sector\n");
+		return outOfRangeError;
+	}
+	if(nblock > q->ns-lba){
+		printf("not enough boxes left\n");
 		return outOfRangeError;
 	}
 
