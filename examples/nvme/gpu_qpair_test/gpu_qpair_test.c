@@ -486,7 +486,7 @@ hello_world(void)
 			qsort(elapsed_arr+10, 600-10, sizeof(double), comp);
 			double *s = elapsed_arr+10;
 			int cnt = 600-10;
-			double median = (s[cnt/2+1] + s[cnt/2])/2;
+			double median = (s[cnt/2-1] + s[cnt/2])/2;
 			double p99 = s[(cnt*99)/100];
 			double min = s[0];
 
