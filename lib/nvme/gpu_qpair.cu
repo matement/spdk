@@ -3,8 +3,11 @@
 #include <chrono>
 #include <assert.h>
 
+/* Max spins on the CQ phase bit before the GPU gives up (timeout). */
 #define GPU_POLL_LIMIT 1000000
+#define prpstride 4096
 
+/* Fill one NVMe submission entry (64B) for a read. */
 __device__ void build_read_cmd(struct spdk_nvme_cmd *c, uint16_t cid,
                                uint64_t prp1, uint64_t lba, uint16_t opc, uint32_t nsid, uint32_t nblock)
 {
@@ -19,28 +22,52 @@ __device__ void build_read_cmd(struct spdk_nvme_cmd *c, uint16_t cid,
         c->nsid = nsid;                 	/* the namespace */
 }
 
-__global__ void gpu_read_one(struct gpu_qpair q, uint16_t cid, uint64_t prp1, uint64_t lba, 
-				uint16_t opc, uint32_t nsid, uint32_t nblock)
+/*
+ * GPU kernel (1 thread): submit one command.
+ * Writes the entry at sq_tail, then rings the SQ tail doorbell.
+ * q is passed by value, so sq_tail is NOT advanced here; the host does it.
+ */
+__global__ void gpu_read_one(struct gpu_qpair q, qargs_t args, int batchsize)
 {
-	uint64_t slot = q.sq_tail;
+	uint64_t slot = q.sq_tail + threadIdx.x;
 	if(q.cq_dead_flag == 1){
 		printf("the cq is dead. Cannot continue\n");
 		return;
 	}
 	struct spdk_nvme_cmd local;
+	
+	uint32_t nblock = args.nblock;
 
+	uint16_t cid = args.cid + threadIdx.x;
+	uint64_t prp1 = args.prp1 + threadIdx.x*prpstride;
+	uint64_t lba = args.lba + threadIdx.x*nblock;
+
+	uint16_t opc = args.opc;
+	uint32_t nsid = args.nsid;
+
+	/* build in registers, then copy the whole entry into the SQ slot */
 	build_read_cmd(&local, cid, prp1, lba, opc, nsid, nblock);
-	q.cmd[slot] = local;
+	q.cmd[slot%q.size] = local;
 
-	slot = (slot+1)%q.size;
-	__threadfence_system();	
-	*q.gpu_sq_tdbl = slot;
+	__threadfence_system();		/* SQ entry must be visible to the device before the doorbell */
+	__syncthreads();		//order the threads
+	if(threadIdx.x == batchsize-1){
+		slot = q.sq_tail + batchsize;
+		*q.gpu_sq_tdbl = slot;	/* ring SQ tail doorbell -> controller fetches the command */
+	}		
 }
 
+/*
+ * GPU kernel (1 thread): wait for one completion.
+ * Spins on the CQ entry at cq_head until its phase bit flips, checks cid and
+ * status, then rings the CQ head doorbell. Errors go back via *perrorCode
+ * (host-mapped memory). cq_head/phase are advanced by the host afterwards.
+ */
 __global__ void gpu_complete_one(struct gpu_qpair q, uint16_t cid, int* perrorCode){
 	uint16_t head = q.cq_head;
 	uint8_t phase = q.phase;
 	int i = 0;
+	/* poll the phase bit; new entry is valid when p == expected phase */
 	while(i < GPU_POLL_LIMIT){
 		if(q.cpl[head].status.p == phase){
 			break;
@@ -53,7 +80,7 @@ __global__ void gpu_complete_one(struct gpu_qpair q, uint16_t cid, int* perrorCo
 		return;
 	}
 
-	__threadfence_system();
+	__threadfence_system();		/* don't read the rest of the CQE before seeing the phase bit */
 	if(q.cpl[head].cid != cid){
 		printf("Missmatch between cids (actual %u, expected %u)\n", q.cpl[head].cid, cid);
 		*perrorCode = cidError;
@@ -66,11 +93,17 @@ __global__ void gpu_complete_one(struct gpu_qpair q, uint16_t cid, int* perrorCo
 			*perrorCode = statusError;
 	}
 	
+	/* consume the entry: ring CQ head doorbell so the controller can reuse the slot */
 	head = (head+1)%(q.size);
 	*(q.gpu_cq_hdbl) = head;
 
 }
 
+/*
+ * Make the host SQ/CQ rings accessible from the GPU:
+ * pin + map them (cudaHostRegisterMapped) and swap q->cmd / q->cpl
+ * to the device pointers. Returns 0 on success, -1 on failure (with cleanup).
+ */
 int translate_to_gpu(struct gpu_qpair *q){
 	struct spdk_nvme_cmd *cmd = q->cmd;              
         volatile struct spdk_nvme_cpl *cpl = q->cpl;
@@ -110,9 +143,18 @@ int translate_to_gpu(struct gpu_qpair *q){
 	return 0;
 }
 
-extern "C" int gpu_read_one_host(struct gpu_qpair *q, uint64_t cid, uint64_t prp1, uint64_t lba, double *elapsed, 
+/*
+ * Host entry point: do one synchronous read through the GPU.
+ *  1. validate args (opcode, block count, LBA range)
+ *  2. launch submit kernel, then completion kernel, and time both
+ *  3. read back the error code from the GPU and update host-side queue state
+ * *elapsed = submit+complete time in microseconds.
+ * On cid mismatch / timeout the queue is marked dead (cq_dead_flag) and unusable.
+ */
+extern "C" int gpu_read_one_host(struct gpu_qpair *q, uint64_t cid, uint64_t prp1, uint64_t lba, double *elapsed,
 				uint16_t opc, uint32_t nsid, uint32_t nblock)
 {
+	/* ---- argument checks ---- */
 	if(q->cq_dead_flag == 1){
 		printf("the cq is dead. Cannot continue\n");
 		return -1;
@@ -139,13 +181,15 @@ extern "C" int gpu_read_one_host(struct gpu_qpair *q, uint64_t cid, uint64_t prp
 		return outOfRangeError;
 	}
 
-	int *hostErrorCode;	
+	/* error code shared between GPU and host (pinned + mapped) */
+	int *hostErrorCode;
 	int *devErrorCode;
 	cudaHostAlloc((void**)&hostErrorCode, sizeof(int), cudaHostAllocMapped);
 	*hostErrorCode = 0;
 	cudaHostGetDevicePointer((void**)&devErrorCode, (void*)hostErrorCode, 0);
 	//get sample timings
 
+	/* both kernels run on the default stream, so complete_one starts after read_one */
 	const auto start = std::chrono::steady_clock::now();
 	gpu_read_one<<<1, 1>>>(*q, cid, prp1, lba, opc, nsid, nblock);
 	cudaError_t err = cudaGetLastError();
@@ -154,6 +198,7 @@ extern "C" int gpu_read_one_host(struct gpu_qpair *q, uint64_t cid, uint64_t prp
 	const auto end = std::chrono::steady_clock::now();
 	(*elapsed) = std::chrono::duration<double, std::micro>(end-start).count();
 
+	/* ---- check launch / kernel errors ---- */
 	cudaError_t err2 = cudaGetLastError();
 	if(err != cudaSuccess){
 		fprintf(stderr, "Launch failure of read_one %s\n", cudaGetErrorString(err));
@@ -171,6 +216,7 @@ extern "C" int gpu_read_one_host(struct gpu_qpair *q, uint64_t cid, uint64_t prp
 		cudaFreeHost(hostErrorCode);
 		return -1;
 	}
+	/* ---- handle result reported by gpu_complete_one ---- */
 	int errorcode = *hostErrorCode;
 	cudaFreeHost(hostErrorCode);
 	if(errorcode == cidError){
@@ -179,18 +225,27 @@ extern "C" int gpu_read_one_host(struct gpu_qpair *q, uint64_t cid, uint64_t prp
 		return -1;
 	}
 	else if(errorcode == timeoutError){
+		/* command was submitted (tail doorbell rung) but no CQE was consumed */
 		q->sq_tail = (q->sq_tail+1)%q->size;
 		q->cq_dead_flag = 1;
 		return -1;
 	}
+	/* mirror what the kernels did: advance SQ tail and CQ head;
+	 * flip expected phase each time the CQ wraps around */
 	q->sq_tail = (q->sq_tail+1)%q->size;
 	q->cq_head = (q->cq_head+1)%q->size;
 	if(q->cq_head == 0){
 		q->phase ^= 1;
 	}
+	/* status error: CQE was consumed normally, queue is still usable */
 	if(errorcode == statusError){
 		printf("Something failed at completion\n");
 		return -1;
 	}
 	return 0;
+}
+
+/* TODO: not implemented yet */
+extern "C" int gpu_read_host(){
+	return 0;	
 }

@@ -14,6 +14,15 @@ enum errorCodes{
 	outOfRangeError = -5
 };
 
+typedef struct qargs{
+	uint16_t cid;
+	uint64_t prp1; 
+	uint64_t lba;
+	uint16_t opc;
+	uint32_t nsid;
+	uint32_t nblock;
+}qargs_t;
+
 struct gpu_qpair{
 	struct spdk_nvme_cmd *cmd;		//submition queue
 	volatile struct spdk_nvme_cpl *cpl; 	//completion queue

@@ -390,9 +390,9 @@ hello_world(void)
 		 */
 		//memset((void *)q.cpl, 0, q.size * sizeof(q.cpl[0]));
 		int loopflag = 0;
-		double elapsed_arr[600];
-		memset(elapsed_arr, 0, 600*sizeof(double));
-		for(n = 0; n < 600; n++){
+		double elapsed_arr[10000];
+		memset(elapsed_arr, 0, 10000*sizeof(double));
+		for(n = 0; n < 10000; n++){
 			memset(gpu_buf, 0, 0x1000);
 			double elapsed = 0.0;
 			rc = gpu_read_one_host(&q, (uint16_t)(n+1), gpu_buf_phys, 0, &elapsed, SPDK_NVME_OPC_READ, nsid, 1);	
@@ -412,7 +412,7 @@ hello_world(void)
 			}
 			
 		}
-		printf("loop stopped at iteration %d of 600\n", n);
+		printf("loop stopped at iteration %d of 10000\n", n);
 		uint64_t nsectors = spdk_nvme_ns_get_num_sectors(ns_entry->ns);
 		if(!loopflag){
 			//check the last block if it returns 
@@ -483,9 +483,9 @@ hello_world(void)
 			spdk_free(spdkbuff4kb);
 			printf("----------------------------------------------------\n");
 
-			qsort(elapsed_arr+10, 600-10, sizeof(double), comp);
+			qsort(elapsed_arr+10, 10000-10, sizeof(double), comp);
 			double *s = elapsed_arr+10;
-			int cnt = 600-10;
+			int cnt = 10000-100;
 			double median = (s[cnt/2-1] + s[cnt/2])/2;
 			double p99 = s[(cnt*99)/100];
 			double min = s[0];
