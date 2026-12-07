@@ -15,7 +15,7 @@ enum errorCodes{
 };
 
 typedef struct qargs{
-	uint16_t cid;
+	uint64_t cid;
 	uint64_t prp1; 
 	uint64_t lba;
 	uint16_t opc;
@@ -41,6 +41,7 @@ extern "C"{
 int gpu_qpair_fill(struct spdk_nvme_qpair *host_qpair, struct gpu_qpair *dev_qpair);
 int translate_to_gpu(struct gpu_qpair *q);
 int gpu_read_one_host(struct gpu_qpair *q, uint64_t cid, uint64_t prp1, uint64_t lba, double *elapsed, uint16_t opc, uint32_t nsid, uint32_t nblock);
+int gpu_read_host(struct gpu_qpair *q, qargs_t *qargs, double *elapsed, uint32_t batchsize);
 #ifdef __cplusplus
 }
 #endif

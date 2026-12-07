@@ -381,7 +381,7 @@ hello_world(void)
                        q.cpl[0].cid, q.cpl[0].status.p,
                        q.cpl[0].status.sct, q.cpl[0].status.sc);
 
-
+		int itterations = 600;
 		/*
 		 * Free the I/O qpair.  This typically is done when an application exits.
 		 *  But SPDK does support freeing and then reallocating qpairs during
@@ -390,9 +390,9 @@ hello_world(void)
 		 */
 		//memset((void *)q.cpl, 0, q.size * sizeof(q.cpl[0]));
 		int loopflag = 0;
-		double elapsed_arr[10000];
-		memset(elapsed_arr, 0, 10000*sizeof(double));
-		for(n = 0; n < 10000; n++){
+		double elapsed_arr[itterations];
+		memset(elapsed_arr, 0, itterations*sizeof(double));
+		for(n = 0; n < itterations; n++){
 			memset(gpu_buf, 0, 0x1000);
 			double elapsed = 0.0;
 			rc = gpu_read_one_host(&q, (uint16_t)(n+1), gpu_buf_phys, 0, &elapsed, SPDK_NVME_OPC_READ, nsid, 1);	
@@ -412,7 +412,7 @@ hello_world(void)
 			}
 			
 		}
-		printf("loop stopped at iteration %d of 10000\n", n);
+		printf("loop stopped at iteration %d of %d\n", n, itterations);
 		uint64_t nsectors = spdk_nvme_ns_get_num_sectors(ns_entry->ns);
 		if(!loopflag){
 			//check the last block if it returns 
@@ -483,9 +483,9 @@ hello_world(void)
 			spdk_free(spdkbuff4kb);
 			printf("----------------------------------------------------\n");
 
-			qsort(elapsed_arr+10, 10000-10, sizeof(double), comp);
+			qsort(elapsed_arr+10, itterations-10, sizeof(double), comp);
 			double *s = elapsed_arr+10;
-			int cnt = 10000-100;
+			int cnt = itterations-100;
 			double median = (s[cnt/2-1] + s[cnt/2])/2;
 			double p99 = s[(cnt*99)/100];
 			double min = s[0];
@@ -495,7 +495,55 @@ hello_world(void)
 		}
 		memset((void *)q.cpl, 0, q.size * sizeof(q.cpl[0]));   /* [4] NEW: clear the whole CQ */
 
-		
+		printf("---------------------------------------------------------\n");
+		int batchsize = 8;
+		uint64_t buffersize = batchsize*4096;
+
+		void *batch_buff = spdk_zmalloc(buffersize, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
+		if(batch_buff == NULL)	exit(-1);
+		uint64_t gpu_batch_buf_phys = spdk_vtophys(batch_buff, &buffersize);
+
+		void *ref_buff = spdk_zmalloc(buffersize, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
+
+
+		memset(elapsed_arr, 0, itterations*sizeof(double));
+		for(n = 0; n < itterations; n++){
+			memset(batch_buff, 0, batchsize*0x1000);
+			double elapsed = 0.0;
+			//rc = gpu_read_one_host(&q, (uint16_t)(n+1), gpu_buf_phys, 0, &elapsed, SPDK_NVME_OPC_READ, nsid, 1);	
+			qargs_t qargs = {(uint64_t)(n+1), gpu_batch_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1};
+			rc = gpu_read_host(&q, &qargs, &elapsed, batchsize);
+			if(rc != 0){
+				fprintf(stderr, "wrapper failed at %d\n", n);
+				loopflag = 1;
+				break;
+			}	
+			if (strcmp((char *)batch_buff, DATA_BUFFER_STRING) != 0) {
+        			printf("iteration %d: wrong data '%.32s' (tail=%u head=%u phase=%u)\n",
+               			n, (char *)batch_buff, q.sq_tail, q.cq_head, q.phase);
+				loopflag = 1;
+ 		       		break;
+			}
+			for(int i = 0; i < batchsize; i++){
+				rc = spdk_read_blocks(ns_entry, (char *)ref_buff + i * 4096, i, 1);
+				if(rc != 0){
+					printf("reference read %d failed\n", i);
+					return;
+				}
+				if(memcmp(batch_buff + i*0x1000, ref_buff +i*0x1000, i*0x1000) != 0){
+					printf("wrong data in itteration %d\n", i);
+					break;
+				}
+			}
+			if(n>=10){	//im ignoring the first 10 itterations to warm up
+				elapsed_arr[n] = elapsed;
+			}
+			
+		}
+		printf("loop stopped at iteration %d of %d\n", n, itterations);
+
+		printf("---------------------------------------------------------\n");
+
 
 		 /* ---- [4] NEW: free the GPU's queue pair and buffer ---- */
                 spdk_nvme_ctrlr_free_io_qpair(gpu_qp);

@@ -51,8 +51,9 @@ __global__ void gpu_read_one(struct gpu_qpair q, qargs_t args, int batchsize)
 
 	__threadfence_system();		/* SQ entry must be visible to the device before the doorbell */
 	__syncthreads();		//order the threads
+	
 	if(threadIdx.x == batchsize-1){
-		slot = q.sq_tail + batchsize;
+		slot = (q.sq_tail + batchsize)%q.size;
 		*q.gpu_sq_tdbl = slot;	/* ring SQ tail doorbell -> controller fetches the command */
 	}		
 }
@@ -191,7 +192,8 @@ extern "C" int gpu_read_one_host(struct gpu_qpair *q, uint64_t cid, uint64_t prp
 
 	/* both kernels run on the default stream, so complete_one starts after read_one */
 	const auto start = std::chrono::steady_clock::now();
-	gpu_read_one<<<1, 1>>>(*q, cid, prp1, lba, opc, nsid, nblock);
+	qargs_t qargs = {cid, prp1, lba, opc, nsid, nblock};
+	gpu_read_one<<<1, 1>>>(*q, qargs, 1);
 	cudaError_t err = cudaGetLastError();
 	gpu_complete_one<<<1, 1>>>(*q, cid, devErrorCode);
 	cudaDeviceSynchronize();
@@ -246,6 +248,98 @@ extern "C" int gpu_read_one_host(struct gpu_qpair *q, uint64_t cid, uint64_t prp
 }
 
 /* TODO: not implemented yet */
-extern "C" int gpu_read_host(){
-	return 0;	
-}
+extern "C" int gpu_read_host(struct gpu_qpair *q, qargs_t *qargs, double *elapsed, uint32_t batchsize){
+
+
+	/* ---- argument checks ---- */
+	if(q->cq_dead_flag == 1){
+		printf("the cq is dead. Cannot continue\n");
+		return -1;
+	}
+
+	if(qargs->opc>0xff){
+		printf("opc>0xff\n");
+		return driverError;
+	}
+	if(qargs->opc != SPDK_NVME_OPC_READ){
+		printf("opc not read\n");
+		return driverError;
+	}
+	if(qargs->nblock<=0){
+		printf("wrong count of blocks\n");
+		return driverError;
+	}
+	if(qargs->lba>=q->ns){
+		printf("out of bounds sector\n");
+		return outOfRangeError;
+	}
+	if(qargs->nblock > q->ns-(qargs->lba)){
+		printf("not enough boxes left\n");
+		return outOfRangeError;
+	}
+
+	/* error code shared between GPU and host (pinned + mapped) */
+	int *hostErrorCode;
+	int *devErrorCode;
+	cudaHostAlloc((void**)&hostErrorCode, sizeof(int), cudaHostAllocMapped);
+	*hostErrorCode = 0;
+	cudaHostGetDevicePointer((void**)&devErrorCode, (void*)hostErrorCode, 0);
+	//get sample timings
+
+	/* both kernels run on the default stream, so complete_one starts after read_one */
+	const auto start = std::chrono::steady_clock::now();
+
+	gpu_read_one<<<1, batchsize>>>(*q, (*qargs), 1);
+	cudaError_t err = cudaGetLastError();
+	gpu_complete_one<<<1, 1>>>(*q, qargs->cid, devErrorCode);
+	cudaDeviceSynchronize();
+	const auto end = std::chrono::steady_clock::now();
+	(*elapsed) = std::chrono::duration<double, std::micro>(end-start).count();
+
+	/* ---- check launch / kernel errors ---- */
+	cudaError_t err2 = cudaGetLastError();
+	if(err != cudaSuccess){
+		fprintf(stderr, "Launch failure of read_one %s\n", cudaGetErrorString(err));
+		cudaFreeHost(hostErrorCode);
+		return -1;
+	}
+	if(err2 != cudaSuccess){
+		fprintf(stderr, "Launch failure of complete_one %s\n", cudaGetErrorString(err2));
+		cudaFreeHost(hostErrorCode);
+		return -1;
+	}
+	err = cudaDeviceSynchronize();
+	if(err != cudaSuccess){
+		fprintf(stderr, "Kernel failure %s\n", cudaGetErrorString(err));
+		cudaFreeHost(hostErrorCode);
+		return -1;
+	}
+	/* ---- handle result reported by gpu_complete_one ---- */
+	int errorcode = *hostErrorCode;
+	cudaFreeHost(hostErrorCode);
+	if(errorcode == cidError){
+		printf("Cid mismatch\n");
+		q->cq_dead_flag = 1;
+		return -1;
+	}
+	else if(errorcode == timeoutError){
+		/* command was submitted (tail doorbell rung) but no CQE was consumed */
+		q->sq_tail = (q->sq_tail+1)%q->size;
+		q->cq_dead_flag = 1;
+		return -1;
+	}
+	/* mirror what the kernels did: advance SQ tail and CQ head;
+	 * flip expected phase each time the CQ wraps around */
+	q->sq_tail = (q->sq_tail+1)%q->size;
+	q->cq_head = (q->cq_head+1)%q->size;
+	if(q->cq_head == 0){
+		q->phase ^= 1;
+	}
+	/* status error: CQE was consumed normally, queue is still usable */
+	if(errorcode == statusError){
+		printf("Something failed at completion\n");
+		return -1;
+	}
+	return 0;
+}	
+
