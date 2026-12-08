@@ -493,9 +493,9 @@ hello_world(void)
 			printf("cnt = %d, fastest = %0.2lfmicrosec, median = %.2lfmicrosec, 99th%% = %.2lf\n", cnt, min, median, p99);
 			
 		}
-		memset((void *)q.cpl, 0, q.size * sizeof(q.cpl[0]));   /* [4] NEW: clear the whole CQ */
+		//memset((void *)q.cpl, 0, q.size * sizeof(q.cpl[0]));   /* [4] NEW: clear the whole CQ */
 
-		printf("---------------------------------------------------------\n");
+		printf("---------------------------------------------------------\nMuntithreaded test START\n");
 		int batchsize = 8;
 		uint64_t buffersize = batchsize*4096;
 
@@ -505,14 +505,47 @@ hello_world(void)
 
 		void *ref_buff = spdk_zmalloc(buffersize, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
 
+		//poison teh buffers
+		memset(batch_buff, 0x66, batchsize*0x1000);
+		memset(ref_buff, 0x77, batchsize*0x1000);
 
 		memset(elapsed_arr, 0, itterations*sizeof(double));
+		printf("batch start: tail=%u head=%u phase=%u\n", q.sq_tail, q.cq_head, q.phase);
+
+		uint32_t nblocksmt = 4096U/spdk_nvme_ns_get_sector_size(ns_entry->ns);
+
+		for(int i = 0; i < batchsize; i++){
+			
+			rc = spdk_read_blocks(ns_entry, (char *)ref_buff + i * 4096, i, 1);
+			if(rc != 0){
+				printf("reference read %d failed\n", i);
+				return;
+			}
+			if(memcmp(batch_buff + i*0x1000, ref_buff +i*0x1000, nblocksmt) != 0){
+				printf("wrong data in itteration %d\n", i);
+				loopflag = 1;
+				break;
+			}
+		}
+
+		uint32_t ss = spdk_nvme_ns_get_sector_size(ns_entry->ns);
+		int dup = 0;
+		for(int a = 0; a < batchsize; a++){
+			for(int b = a + 1; b < batchsize; b++){
+				if(memcmp((char *)ref_buff + a*4096, (char *)ref_buff + b*4096, ss) == 0){
+					printf("LBA %d and LBA %d are identical\n", a, b);
+					dup = 1;
+				}
+			}
+		}
+
 		for(n = 0; n < itterations; n++){
 			memset(batch_buff, 0, batchsize*0x1000);
 			double elapsed = 0.0;
 			//rc = gpu_read_one_host(&q, (uint16_t)(n+1), gpu_buf_phys, 0, &elapsed, SPDK_NVME_OPC_READ, nsid, 1);	
 			qargs_t qargs = {(uint64_t)(n+1), gpu_batch_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1};
 			rc = gpu_read_host(&q, &qargs, &elapsed, batchsize);
+			loopflag = 0;
 			if(rc != 0){
 				fprintf(stderr, "wrapper failed at %d\n", n);
 				loopflag = 1;
@@ -524,25 +557,23 @@ hello_world(void)
 				loopflag = 1;
  		       		break;
 			}
-			for(int i = 0; i < batchsize; i++){
-				rc = spdk_read_blocks(ns_entry, (char *)ref_buff + i * 4096, i, 1);
-				if(rc != 0){
-					printf("reference read %d failed\n", i);
-					return;
-				}
-				if(memcmp(batch_buff + i*0x1000, ref_buff +i*0x1000, i*0x1000) != 0){
-					printf("wrong data in itteration %d\n", i);
-					break;
-				}
-			}
+
 			if(n>=10){	//im ignoring the first 10 itterations to warm up
 				elapsed_arr[n] = elapsed;
 			}
-			
+			if(loopflag == 1)	break;
+
 		}
 		printf("loop stopped at iteration %d of %d\n", n, itterations);
 
-		printf("---------------------------------------------------------\n");
+		if(loopflag == 0){
+			printf("PASS\n");
+		}
+		else{
+			printf("FAIL\n");
+		}
+
+		printf("Muntithreaded test END\n---------------------------------------------------------\n");
 
 
 		 /* ---- [4] NEW: free the GPU's queue pair and buffer ---- */
