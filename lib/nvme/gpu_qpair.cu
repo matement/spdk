@@ -64,12 +64,13 @@ __global__ void gpu_read_one(struct gpu_qpair q, qargs_t args, int batchsize)
  * status, then rings the CQ head doorbell. Errors go back via *perrorCode
  * (host-mapped memory). cq_head/phase are advanced by the host afterwards.
  */
-__global__ void gpu_complete_one(struct gpu_qpair q, uint16_t cid, int* perrorCode){
+__global__ void gpu_complete_one(struct gpu_qpair q, uint16_t cid, uint64_t n, int* perrorCode){
 	uint16_t head = q.cq_head;
 	uint8_t phase = q.phase;
 	volatile uint32_t *dw3 = (volatile uint32_t *)&q.cpl[head] + 3;
 	uint32_t v = 0;
 	int i = 0;
+	
 	while(i < GPU_POLL_LIMIT){
 		v = *dw3;
 		if(((v >> 16) & 1) == phase){
@@ -88,11 +89,13 @@ __global__ void gpu_complete_one(struct gpu_qpair q, uint16_t cid, int* perrorCo
 	uint32_t sc = (v >> 17) & 0xFF;
 	uint32_t sct = (v >> 25) & 0x7;
 
-	if(got_cid != cid){
-		printf("Missmatch between cids (actual %u, expected %u) head %u phase %u\n", got_cid, cid, head, phase);
+	if((uint16_t)(got_cid - cid) >= n){
+		printf("cid %u outside batch [%u, %u) head %u phase %u\n", got_cid, cid, cid + n, head, phase);
 		*perrorCode = cidError;
 		return;
 	}
+
+
 	if(sc != 0 || sct != 0){
 		printf("status error sc %u sct %u\n", sc, sct);
 		*perrorCode = statusError;
@@ -198,7 +201,7 @@ extern "C" int gpu_read_one_host(struct gpu_qpair *q, uint64_t cid, uint64_t prp
 	qargs_t qargs = {cid, prp1, lba, opc, nsid, nblock};
 	gpu_read_one<<<1, 1>>>(*q, qargs, 1);
 	cudaError_t err = cudaGetLastError();
-	gpu_complete_one<<<1, 1>>>(*q, cid, devErrorCode);
+	gpu_complete_one<<<1, 1>>>(*q, cid, 1, devErrorCode);
 	cudaDeviceSynchronize();
 	const auto end = std::chrono::steady_clock::now();
 	(*elapsed) = std::chrono::duration<double, std::micro>(end-start).count();
@@ -302,7 +305,7 @@ extern "C" int gpu_read_host(struct gpu_qpair *q, qargs_t *qargs, double *elapse
 	for(int i = 0; i<batchsize; i++){
 		*hostErrorCode = 0;
 
-		gpu_complete_one<<<1, 1>>>(*q, qargs->cid+i, devErrorCode);
+		gpu_complete_one<<<1, 1>>>(*q, qargs->cid+i, batchsize, devErrorCode);
 		
 		/* ---- check launch / kernel errors ---- */
 		cudaError_t err2 = cudaGetLastError();
