@@ -551,6 +551,7 @@ hello_world(void)
 			for(int b = a + 1; b < batchsize; b++){
 				if(memcmp((char *)ref_buff + a * 4096, (char *)ref_buff + b * 4096, ss) == 0){
 					printf("LBA %d and LBA %d are identical\n", a, b);
+					return;
 				}
 			}
 		}
@@ -588,6 +589,17 @@ hello_world(void)
 		}
 		printf("loop stopped at iteration %d of %d\n", n, itterations);
 		printf(loopflag == 0 ? "PASS\n" : "FAIL\n");
+
+		double elapsed2 = 0.0;
+		qargs_t bad = {5001, gpu_batch_buf_phys, nsectors-4, SPDK_NVME_OPC_READ, nsid, 1};
+		int error = gpu_read_host(&q, &bad, &elapsed2, &batchsize);
+		printf("after bad:   rc=%d tail=%u head=%u\n", rc, q.sq_tail, q.cq_head);
+		
+		
+		memset(batch_buff, 0x66, want);
+		qargs_t good = {5001, gpu_batch_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1};
+		int error = gpu_read_host(&q, &good, &elapsed2, &batchsize);
+		printf("after good:   rc=%d tail=%u head=%u\n", rc, q.sq_tail, q.cq_head);
 
 		spdk_free(batch_buff);
 		spdk_free(ref_buff);
