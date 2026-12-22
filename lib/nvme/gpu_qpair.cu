@@ -305,7 +305,7 @@ extern "C" int gpu_read_host(struct gpu_qpair *q, qargs_t *qargs, double *elapse
 	for(int i = 0; i<batchsize; i++){
 		*hostErrorCode = 0;
 
-		gpu_complete_one<<<1, 1>>>(*q, qargs->cid+i, batchsize, devErrorCode);
+		gpu_complete_one<<<1, 1>>>(*q, qargs->cid, batchsize, devErrorCode);
 		
 		/* ---- check launch / kernel errors ---- */
 		cudaError_t err2 = cudaGetLastError();

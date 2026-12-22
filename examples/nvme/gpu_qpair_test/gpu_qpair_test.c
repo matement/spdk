@@ -558,7 +558,7 @@ hello_world(void)
 		memset(elapsed_arr, 0, itterations * sizeof(double));
 		printf("batch start: tail=%u head=%u phase=%u\n", q.sq_tail, q.cq_head, q.phase);
 		loopflag = 0;
-
+		printf("Batch size = %d\n", batchsize);
 		for(n = 0; n < itterations; n++){
 			memset(batch_buff, 0x66, want);
 			double elapsed = 0.0;
