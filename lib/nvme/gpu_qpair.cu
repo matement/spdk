@@ -5,6 +5,7 @@
 
 /* Max spins on the CQ phase bit before the GPU gives up (timeout). */
 #define GPU_POLL_LIMIT 1000000
+/* Byte offset between consecutive commands' buffers in a batch (one page each). */
 #define prpstride 4096
 
 /* Fill one NVMe submission entry (64B) for a read. */
@@ -23,11 +24,34 @@ __device__ void build_read_cmd(struct spdk_nvme_cmd *c, uint16_t cid,
 }
 
 /*
- * GPU kernel (1 thread): submit one command.
- * Writes the entry at sq_tail, then rings the SQ tail doorbell.
+ * GPU kernel (1 thread): submit one command at sq_tail and ring the SQ tail doorbell.
  * q is passed by value, so sq_tail is NOT advanced here; the host does it.
  */
-__global__ void gpu_read_one(struct gpu_qpair q, qargs_t args, int batchsize)
+__global__ void gpu_read_one(struct gpu_qpair q, uint16_t cid, uint64_t prp1, uint64_t lba,
+				uint16_t opc, uint32_t nsid, uint32_t nblock)
+{
+	uint64_t slot = q.sq_tail;
+	if(q.cq_dead_flag == 1){
+		printf("the cq is dead. Cannot continue\n");
+		return;
+	}
+	struct spdk_nvme_cmd local;
+
+	build_read_cmd(&local, cid, prp1, lba, opc, nsid, nblock);
+	q.cmd[slot] = local;
+
+	slot = (slot+1)%q.size;
+	__threadfence_system();
+	*q.gpu_sq_tdbl = slot;
+}
+
+/*
+ * GPU kernel (batchsize threads, single block): thread i submits command i at
+ * sq_tail+i, with cid/prp1/lba offset by i. Only the last thread rings the
+ * SQ tail doorbell, once for the whole batch.
+ * q is passed by value, so sq_tail is NOT advanced here; the host does it.
+ */
+__global__ void gpu_read_batch(struct gpu_qpair q, qargs_t args, int batchsize)
 {
 	uint64_t slot = q.sq_tail + threadIdx.x;
 	if(q.cq_dead_flag == 1){
@@ -50,7 +74,7 @@ __global__ void gpu_read_one(struct gpu_qpair q, qargs_t args, int batchsize)
 	q.cmd[slot%q.size] = local;
 
 	__threadfence_system();		/* SQ entry must be visible to the device before the doorbell */
-	__syncthreads();		//order the threads
+	__syncthreads();		/* every thread's entry is written before the doorbell below */
 	
 	if(threadIdx.x == batchsize-1){
 		slot = (q.sq_tail + batchsize)%q.size;
@@ -63,10 +87,13 @@ __global__ void gpu_read_one(struct gpu_qpair q, qargs_t args, int batchsize)
  * Spins on the CQ entry at cq_head until its phase bit flips, checks cid and
  * status, then rings the CQ head doorbell. Errors go back via *perrorCode
  * (host-mapped memory). cq_head/phase are advanced by the host afterwards.
+ * Any cid in [cid, cid+n) is accepted, since a batch can complete out of order.
  */
 __global__ void gpu_complete_one(struct gpu_qpair q, uint16_t cid, uint64_t n, int* perrorCode){
 	uint16_t head = q.cq_head;
 	uint8_t phase = q.phase;
+	/* CQE dword 3: cid[15:0] phase[16] sc[24:17] sct[27:25]; one volatile load
+	 * so phase, cid and status all come from the same read */
 	volatile uint32_t *dw3 = (volatile uint32_t *)&q.cpl[head] + 3;
 	uint32_t v = 0;
 	int i = 0;
@@ -89,6 +116,7 @@ __global__ void gpu_complete_one(struct gpu_qpair q, uint16_t cid, uint64_t n, i
 	uint32_t sc = (v >> 17) & 0xFF;
 	uint32_t sct = (v >> 25) & 0x7;
 
+	/* uint16_t subtraction keeps the range check correct when cids wrap */
 	if((uint16_t)(got_cid - cid) >= n){
 		printf("cid %u outside batch [%u, %u) head %u phase %u\n", got_cid, cid, cid + n, head, phase);
 		*perrorCode = cidError;
@@ -103,6 +131,56 @@ __global__ void gpu_complete_one(struct gpu_qpair q, uint16_t cid, uint64_t n, i
 
 	head = (head + 1) % q.size;
 	*(q.gpu_cq_hdbl) = head;
+}
+
+__global__ void gpu_complete_batch(struct gpu_qpair q, uint16_t cid, uint32_t n, int* perrorCode){
+	uint16_t head = q.cq_head;
+	uint8_t phase = q.phase;
+	
+	int pos = head + threadIdx.x;
+	int slot = pos % q.size;
+	if(pos>=q.size)
+		phase ^= 1;
+	
+	/* CQE dword 3: cid[15:0] phase[16] sc[24:17] sct[27:25]; one volatile load
+	 * so phase, cid and status all come from the same read */
+	volatile uint32_t *dw3 = (volatile uint32_t *)&q.cpl[slot] + 3;
+	uint32_t v = 0;
+	int i = 0;
+	
+	while(i < GPU_POLL_LIMIT){
+		v = *dw3;
+		if(((v >> 16) & 1) == phase){
+			break;
+		}
+		i++;
+	}
+	if(i == GPU_POLL_LIMIT){
+		printf("GPU timeout\n");
+		perrorCode[threadIdx.x] = timeoutError;
+	}
+	__threadfence_system();
+
+	uint16_t got_cid = v & 0xFFFF;
+	uint32_t sc = (v >> 17) & 0xFF;
+	uint32_t sct = (v >> 25) & 0x7;
+
+	/* uint16_t subtraction keeps the range check correct when cids wrap */
+	if((uint16_t)(got_cid - cid) >= n){
+		printf("cid %u outside batch [%u, %u) head %u phase %u\n", got_cid, cid, cid + n, head, phase);
+		perrorCode[threadIdx.x] = cidError;
+	}
+
+
+	if(sc != 0 || sct != 0){
+		printf("status error sc %u sct %u\n", sc, sct);
+		perrorCode[threadIdx.x] = statusError;
+	}
+
+	__syncthreads();
+	if(threadIdx.x == 0){
+        	*(q.gpu_cq_hdbl) = (q.cq_head + n) % q.size;
+	}
 }
 
 /*
@@ -198,8 +276,7 @@ extern "C" int gpu_read_one_host(struct gpu_qpair *q, uint64_t cid, uint64_t prp
 
 	/* both kernels run on the default stream, so complete_one starts after read_one */
 	const auto start = std::chrono::steady_clock::now();
-	qargs_t qargs = {cid, prp1, lba, opc, nsid, nblock};
-	gpu_read_one<<<1, 1>>>(*q, qargs, 1);
+	gpu_read_one<<<1, 1>>>(*q, cid, prp1, lba, opc, nsid, nblock);
 	cudaError_t err = cudaGetLastError();
 	gpu_complete_one<<<1, 1>>>(*q, cid, 1, devErrorCode);
 	cudaDeviceSynchronize();
@@ -253,7 +330,12 @@ extern "C" int gpu_read_one_host(struct gpu_qpair *q, uint64_t cid, uint64_t prp
 	return 0;
 }
 
-/* TODO: not implemented yet */
+/*
+ * Host entry point: synchronous batch of batchsize reads through the GPU.
+ * One gpu_read_batch launch submits all commands, then one gpu_complete_one
+ * launch per CQE (host advances cq_head/phase between launches, since q is by value).
+ * Status errors don't stop the loop; cid mismatch / timeout mark the queue dead.
+ */
 extern "C" int gpu_read_host(struct gpu_qpair *q, qargs_t *qargs, double *elapsed, uint32_t batchsize){
 
 
@@ -299,9 +381,20 @@ extern "C" int gpu_read_host(struct gpu_qpair *q, qargs_t *qargs, double *elapse
 	/* both kernels run on the default stream, so complete_one starts after read_one */
 	const auto start = std::chrono::steady_clock::now();
 	int errorcode;
-	gpu_read_one<<<1, batchsize>>>(*q, (*qargs), batchsize);
+	gpu_read_batch<<<1, batchsize>>>(*q, (*qargs), batchsize);
 	cudaError_t err = cudaGetLastError();
+
+	if(err != cudaSuccess){
+			fprintf(stderr, "Launch failure of read_one %s\n", cudaGetErrorString(err));
+			cudaFreeHost(hostErrorCode);
+			return -1;
+	}
+	q->sq_tail = (q->sq_tail+batchsize)%q->size;
+
 	int statusErrorFlag = 0; 
+	int *devErrorArray;
+	cudaHostAlloc();
+	gpu_complete_batch(*q, qargs->cid, batchsize, devErrorArray);
 	for(int i = 0; i<batchsize; i++){
 		*hostErrorCode = 0;
 
@@ -309,20 +402,19 @@ extern "C" int gpu_read_host(struct gpu_qpair *q, qargs_t *qargs, double *elapse
 		
 		/* ---- check launch / kernel errors ---- */
 		cudaError_t err2 = cudaGetLastError();
-		if(err != cudaSuccess){
-			fprintf(stderr, "Launch failure of read_one %s\n", cudaGetErrorString(err));
-			cudaFreeHost(hostErrorCode);
-			return -1;
-		}
+		
 		if(err2 != cudaSuccess){
 			fprintf(stderr, "Launch failure of complete_one %s\n", cudaGetErrorString(err2));
 			cudaFreeHost(hostErrorCode);
+			q->cq_dead_flag = 1;
 			return -1;
 		}
 		err = cudaDeviceSynchronize();
 		if(err != cudaSuccess){
 			fprintf(stderr, "Kernel failure %s\n", cudaGetErrorString(err));
 			cudaFreeHost(hostErrorCode);
+			q->cq_dead_flag = 1;
+
 			return -1;
 		}
 		q->cq_head = (q->cq_head+1)%q->size;
@@ -348,6 +440,7 @@ extern "C" int gpu_read_host(struct gpu_qpair *q, qargs_t *qargs, double *elapse
 			statusErrorFlag = 1;
 		}
 	}
+	
 	if(statusErrorFlag == 1){
 		cudaFreeHost(hostErrorCode);
 		return -1;
@@ -355,10 +448,6 @@ extern "C" int gpu_read_host(struct gpu_qpair *q, qargs_t *qargs, double *elapse
 	const auto end = std::chrono::steady_clock::now();
 	(*elapsed) = std::chrono::duration<double, std::micro>(end-start).count();
 	cudaFreeHost(hostErrorCode);
-		
-	/* mirror what the kernels did: advance SQ tail and CQ head;
-	 * flip expected phase each time the CQ wraps around */
-	q->sq_tail = (q->sq_tail+batchsize)%q->size;
 	
 	return 0;
 }	
