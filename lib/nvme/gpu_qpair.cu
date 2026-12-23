@@ -155,10 +155,7 @@ __global__ void gpu_complete_batch(struct gpu_qpair q, uint16_t cid, uint32_t n,
 		}
 		i++;
 	}
-	if(i == GPU_POLL_LIMIT){
-		printf("GPU timeout\n");
-		perrorCode[threadIdx.x] = timeoutError;
-	}
+	
 	__threadfence_system();
 
 	uint16_t got_cid = v & 0xFFFF;
@@ -166,15 +163,18 @@ __global__ void gpu_complete_batch(struct gpu_qpair q, uint16_t cid, uint32_t n,
 	uint32_t sct = (v >> 25) & 0x7;
 
 	/* uint16_t subtraction keeps the range check correct when cids wrap */
-	if((uint16_t)(got_cid - cid) >= n){
-		printf("cid %u outside batch [%u, %u) head %u phase %u\n", got_cid, cid, cid + n, head, phase);
-		perrorCode[threadIdx.x] = cidError;
-	}
-
 
 	if(sc != 0 || sct != 0){
 		printf("status error sc %u sct %u\n", sc, sct);
 		perrorCode[threadIdx.x] = statusError;
+	}
+	else if((uint16_t)(got_cid - cid) >= n){
+		printf("cid %u outside batch [%u, %u) head %u phase %u\n", got_cid, cid, cid + n, head, phase);
+		perrorCode[threadIdx.x] = cidError;
+	}
+	else if(i == GPU_POLL_LIMIT){
+		printf("GPU timeout\n");
+		perrorCode[threadIdx.x] = timeoutError;
 	}
 
 	__syncthreads();
