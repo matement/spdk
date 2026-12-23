@@ -370,13 +370,9 @@ extern "C" int gpu_read_host(struct gpu_qpair *q, qargs_t *qargs, double *elapse
 		return outOfRangeError;
 	}
 
-	/* error code shared between GPU and host (pinned + mapped) */
-	int *hostErrorCode;
-	int *devErrorCode;
-	cudaHostAlloc((void**)&hostErrorCode, sizeof(int), cudaHostAllocMapped);
-	*hostErrorCode = 0;
-	cudaHostGetDevicePointer((void**)&devErrorCode, (void*)hostErrorCode, 0);
-	//get sample timings
+	int *devErrorArray;
+	cudaHostAlloc((void**)&devErrorArray, batchsize*sizeof(int), cudaHostAllocMapped);
+	memset(devErrorArray, 0, batchsize*sizeof(int));
 
 	/* both kernels run on the default stream, so complete_one starts after read_one */
 	const auto start = std::chrono::steady_clock::now();
@@ -386,53 +382,53 @@ extern "C" int gpu_read_host(struct gpu_qpair *q, qargs_t *qargs, double *elapse
 
 	if(err != cudaSuccess){
 			fprintf(stderr, "Launch failure of read_one %s\n", cudaGetErrorString(err));
-			cudaFreeHost(hostErrorCode);
+			cudaFreeHost(devErrorArray);
 			return -1;
 	}
 	q->sq_tail = (q->sq_tail+batchsize)%q->size;
 
 	int statusErrorFlag = 0; 
-	int *devErrorArray;
-	cudaHostAlloc();
-	gpu_complete_batch(*q, qargs->cid, batchsize, devErrorArray);
-	for(int i = 0; i<batchsize; i++){
-		*hostErrorCode = 0;
+	
+	gpu_complete_batch<<<1, batchsize>>>(*q, qargs->cid, batchsize, devErrorArray);
+	cudaError_t err2 = cudaGetLastError();
 
-		gpu_complete_one<<<1, 1>>>(*q, qargs->cid, batchsize, devErrorCode);
-		
-		/* ---- check launch / kernel errors ---- */
-		cudaError_t err2 = cudaGetLastError();
-		
-		if(err2 != cudaSuccess){
+	if(err2 != cudaSuccess){
 			fprintf(stderr, "Launch failure of complete_one %s\n", cudaGetErrorString(err2));
-			cudaFreeHost(hostErrorCode);
+			cudaFreeHost(devErrorArray);
 			q->cq_dead_flag = 1;
 			return -1;
-		}
-		err = cudaDeviceSynchronize();
-		if(err != cudaSuccess){
-			fprintf(stderr, "Kernel failure %s\n", cudaGetErrorString(err));
-			cudaFreeHost(hostErrorCode);
-			q->cq_dead_flag = 1;
+	}
+	err = cudaDeviceSynchronize();
+	if(err != cudaSuccess){
+		fprintf(stderr, "Kernel failure %s\n", cudaGetErrorString(err));
+		cudaFreeHost(devErrorArray);
+		q->cq_dead_flag = 1;
 
-			return -1;
-		}
-		q->cq_head = (q->cq_head+1)%q->size;
-		if(q->cq_head == 0){
-			q->phase ^= 1;
-		}
-		errorcode = *hostErrorCode;
+		return -1;
+	}
+	const auto end = std::chrono::steady_clock::now();
+	(*elapsed) = std::chrono::duration<double, std::micro>(end-start).count();
+
+	int new_head = (q->cq_head+batchsize)%q->size;
+	if(new_head < q->cq_head){
+		q->phase ^= 1;
+	}
+	q->cq_head = new_head;
+
+	for(int i = 0; i<batchsize; ++i){
+		errorcode = devErrorArray[i];
+	
 		if(errorcode == cidError){
 			printf("Cid mismatch\n");
 			q->cq_dead_flag = 1;
-			cudaFreeHost(hostErrorCode);
+			cudaFreeHost(devErrorArray);
 
 			return -1;
 		}
 		if(errorcode == timeoutError){
 			/* command was submitted (tail doorbell rung) but no CQE was consumed */
 			q->cq_dead_flag = 1;
-			cudaFreeHost(hostErrorCode);
+			cudaFreeHost(devErrorArray);
 
 			return -1;
 		}
@@ -441,14 +437,13 @@ extern "C" int gpu_read_host(struct gpu_qpair *q, qargs_t *qargs, double *elapse
 		}
 	}
 	
+	
 	if(statusErrorFlag == 1){
-		cudaFreeHost(hostErrorCode);
+		cudaFreeHost(devErrorArray);
 		return -1;
 	}
-	const auto end = std::chrono::steady_clock::now();
-	(*elapsed) = std::chrono::duration<double, std::micro>(end-start).count();
-	cudaFreeHost(hostErrorCode);
 	
+	cudaFreeHost(devErrorArray);
 	return 0;
 }	
 
