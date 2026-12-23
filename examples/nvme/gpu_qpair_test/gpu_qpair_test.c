@@ -500,7 +500,7 @@ hello_world(void)
 
 			qsort(elapsed_arr+10, itterations-10, sizeof(double), comp);
 			double *s = elapsed_arr+10;
-			int cnt = itterations-100;
+			int cnt = itterations-10;
 			double median = (s[cnt/2-1] + s[cnt/2])/2;
 			double p99 = s[(cnt*99)/100];
 			double min = s[0];
@@ -511,7 +511,7 @@ hello_world(void)
 		//memset((void *)q.cpl, 0, q.size * sizeof(q.cpl[0]));   /* [4] NEW: clear the whole CQ */
 
 		printf("---------------------------------------------------------\nMuntithreaded test START\n");
-		int batchsize = 60;
+		int batchsize = 64;
 		uint64_t want = (uint64_t)batchsize * 4096;
 		uint64_t buffersize = want;
 		uint32_t ss = spdk_nvme_ns_get_sector_size(ns_entry->ns);
@@ -589,17 +589,27 @@ hello_world(void)
 		}
 		printf("loop stopped at iteration %d of %d\n", n, itterations);
 		printf(loopflag == 0 ? "PASS\n" : "FAIL\n");
+		if(!loopflag){
+			qsort(elapsed_arr+10, itterations-10, sizeof(double), comp);
+			double *bs = elapsed_arr+10;
+			int bcnt = itterations-10;
+			double bmedian = (bs[bcnt/2-1] + bs[bcnt/2])/2;
+			double bp99 = bs[(bcnt*99)/100];
+			double bmin = bs[0];
+			printf("batch cnt = %d, fastest = %0.2lfmicrosec, median = %.2lfmicrosec, 99th%% = %.2lf, median/batchsize = %.2lfmicrosec\n",
+			       bcnt, bmin, bmedian, bp99, bmedian / batchsize);
+		}
 
 		double elapsed2 = 0.0;
 		qargs_t bad = {5001, gpu_batch_buf_phys, nsectors-4, SPDK_NVME_OPC_READ, nsid, 1};
 		int error = gpu_read_host(&q, &bad, &elapsed2, batchsize);
-		printf("after bad:   rc=%d tail=%u head=%u\n", rc, q.sq_tail, q.cq_head);
+		printf("after bad:   error=%d tail=%u head=%u\n", error, q.sq_tail, q.cq_head);
 		
 		
 		memset(batch_buff, 0x66, want);
-		qargs_t good = {5001, gpu_batch_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1};
+		qargs_t good = {5101, gpu_batch_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1};
 		error = gpu_read_host(&q, &good, &elapsed2, batchsize);
-		printf("after good:   rc=%d tail=%u head=%u\n", rc, q.sq_tail, q.cq_head);
+		printf("after good:   error=%d tail=%u head=%u\n", error, q.sq_tail, q.cq_head);
 
 		spdk_free(batch_buff);
 		spdk_free(ref_buff);

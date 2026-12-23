@@ -24,7 +24,8 @@ __device__ void build_read_cmd(struct spdk_nvme_cmd *c, uint16_t cid,
 }
 
 /*
- * GPU kernel (1 thread): submit one command at sq_tail and ring the SQ tail doorbell.
+ * GPU kernel (1 thread, launched <<<1, 1>>> by gpu_read_one_host): submit one command
+ * at sq_tail and ring the SQ tail doorbell. Batches go through gpu_read_batch instead.
  * q is passed by value, so sq_tail is NOT advanced here; the host does it.
  */
 __global__ void gpu_read_one(struct gpu_qpair q, uint16_t cid, uint64_t prp1, uint64_t lba,
@@ -83,11 +84,12 @@ __global__ void gpu_read_batch(struct gpu_qpair q, qargs_t args, int batchsize)
 }
 
 /*
- * GPU kernel (1 thread): wait for one completion.
+ * GPU kernel (1 thread, launched <<<1, 1>>> by gpu_read_one_host with n = 1):
+ * wait for one completion.
  * Spins on the CQ entry at cq_head until its phase bit flips, checks cid and
  * status, then rings the CQ head doorbell. Errors go back via *perrorCode
  * (host-mapped memory). cq_head/phase are advanced by the host afterwards.
- * Any cid in [cid, cid+n) is accepted, since a batch can complete out of order.
+ * The cid check accepts [cid, cid+n); batches use gpu_complete_batch instead.
  */
 __global__ void gpu_complete_one(struct gpu_qpair q, uint16_t cid, uint64_t n, int* perrorCode){
 	uint16_t head = q.cq_head;
