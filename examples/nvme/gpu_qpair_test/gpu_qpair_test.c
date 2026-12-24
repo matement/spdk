@@ -601,7 +601,7 @@ hello_world(void)
 		}
 
 		double elapsed2 = 0.0;
-		qargs_t bad = {5001, gpu_batch_buf_phys, nsectors-1, SPDK_NVME_OPC_READ, nsid, 1};
+		qargs_t bad = {5001, gpu_batch_buf_phys, nsectors - (batchsize - 1), SPDK_NVME_OPC_READ, nsid, 1};
 		int error = gpu_read_host(&q, &bad, &elapsed2, batchsize);
 		printf("after bad:   error=%d tail=%u head=%u\n", error, q.sq_tail, q.cq_head);
 		
