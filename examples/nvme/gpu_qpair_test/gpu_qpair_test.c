@@ -511,7 +511,7 @@ hello_world(void)
 		//memset((void *)q.cpl, 0, q.size * sizeof(q.cpl[0]));   /* [4] NEW: clear the whole CQ */
 
 		printf("---------------------------------------------------------\nMuntithreaded test START\n");
-		int batchsize = 64;
+		int batchsize = 255;
 		uint64_t want = (uint64_t)batchsize * 4096;
 		uint64_t buffersize = want;
 		uint32_t ss = spdk_nvme_ns_get_sector_size(ns_entry->ns);
@@ -601,13 +601,13 @@ hello_world(void)
 		}
 
 		double elapsed2 = 0.0;
-		qargs_t bad = {5001, gpu_batch_buf_phys, nsectors-4, SPDK_NVME_OPC_READ, nsid, 1};
+		qargs_t bad = {5001, gpu_batch_buf_phys, nsectors-1, SPDK_NVME_OPC_READ, nsid, 1};
 		int error = gpu_read_host(&q, &bad, &elapsed2, batchsize);
 		printf("after bad:   error=%d tail=%u head=%u\n", error, q.sq_tail, q.cq_head);
 		
 		
 		memset(batch_buff, 0x66, want);
-		qargs_t good = {5101, gpu_batch_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1};
+		qargs_t good = {6001, gpu_batch_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1};
 		error = gpu_read_host(&q, &good, &elapsed2, batchsize);
 		printf("after good:   error=%d tail=%u head=%u\n", error, q.sq_tail, q.cq_head);
 
@@ -615,6 +615,7 @@ hello_world(void)
 		spdk_free(ref_buff);
 		printf("Muntithreaded test END\n---------------------------------------------------------\n");
 
+		memset((void *)q.cpl, 0, q.size * sizeof(q.cpl[0]));
 		 /* ---- [4] NEW: free the GPU's queue pair and buffer ---- */
                 spdk_nvme_ctrlr_free_io_qpair(gpu_qp);
 		spdk_nvme_ctrlr_free_io_qpair(ns_entry->qpair);
