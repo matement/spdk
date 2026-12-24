@@ -511,7 +511,7 @@ hello_world(void)
 		//memset((void *)q.cpl, 0, q.size * sizeof(q.cpl[0]));   /* [4] NEW: clear the whole CQ */
 
 		printf("---------------------------------------------------------\nMuntithreaded test START\n");
-		int batchsize = 255;
+		int batchsize = 60;
 		uint64_t want = (uint64_t)batchsize * 4096;
 		uint64_t buffersize = want;
 		uint32_t ss = spdk_nvme_ns_get_sector_size(ns_entry->ns);

@@ -113,11 +113,96 @@ spdk_write_blocks(struct ns_entry *ns_entry, void *buf, uint64_t lba, uint32_t n
 	return state == 1 ? 0 : -1;
 }
 
+#define NUM_RUNS 13
+#define NUM_ITERS 1000
+
+static int
+run_batches(struct gpu_qpair *q, void *batch_buff, void *ref_buff, uint64_t batch_phys,
+	    uint32_t nsid, uint32_t ss, int batchsize, int iters,
+	    uint64_t *next_cid, double *samples, int run)
+{
+	int failed = 0;
+	int rc;
+	for (int iter = 0; iter < iters; iter++) {
+		memset(batch_buff, 0x66, (size_t)batchsize * SLOT_STRIDE);
+
+		qargs_t qargs = {*next_cid, batch_phys, 0, SPDK_NVME_OPC_READ, nsid, 1};
+		*(next_cid) += batchsize;
+		double num = 0;
+		double *sample;
+		if(samples == NULL){
+			sample = &num;
+		}
+		else{
+			sample = &samples[iter];
+		}
+		rc = gpu_read_host(q, &qargs, sample, batchsize);
+		if (rc != 0) {
+			printf("gpu_read_host failed at run %d (batch %d) iter %d: %d\n",
+				run, batchsize, iter, rc);
+			failed = 1;
+			break;
+		}
+
+		for (int i = 0; i < batchsize; i++) {
+			unsigned char *g = (unsigned char *)batch_buff + (size_t)i * SLOT_STRIDE;
+			unsigned char *r = (unsigned char *)ref_buff + (size_t)i * SLOT_STRIDE;
+
+			if (memcmp(g, r, ss) != 0) {
+				printf("run %d (batch %d) iter %d slot %d wrong: got %02x %02x %02x %02x, want %02x %02x %02x %02x\n",
+					run, batchsize, iter, i, g[0], g[1], g[2], g[3], r[0], r[1], r[2], r[3]);
+				failed = 1;
+				break;
+			}
+		}
+		if (failed) {
+			break;
+		}
+	}
+	return failed;
+}
+
 static void
 run_benchmark(struct gpu_qpair *q, void *batch_buff, void *ref_buff, uint64_t batch_phys,
 	      uint32_t nsid, uint32_t ss)
 {
+	static const int batchsizes[NUM_RUNS] = {1, 2, 4, 8, 16, 32, 60, 63, 64, 65, 128, 192, 255};
+	static double samples[NUM_ITERS];
+	/* keeps increasing across every batch of every N, so no two batches
+	 * share a CID range; uint16_t wrap is handled by the kernel's range check */
+	uint64_t next_cid = 1;
+	int failed = 0;
+	int run, iter = 0, i;
 
+	//printf("THIS IS ONLY BATCHISE = 60\n");
+
+	
+	int failed2 = run_batches(q, batch_buff, ref_buff, batch_phys, nsid, ss, 64, 5000, &next_cid, NULL, -1);
+	if(failed2) return -1;
+
+
+	for (run = 0; run < NUM_RUNS; run++) {
+		int batchsize = batchsizes[run];
+		double sum = 0;
+
+		failed = run_batches(q, batch_buff, ref_buff, batch_phys, nsid, ss, batchsize, NUM_ITERS, &next_cid, samples, run);
+
+		
+		if (failed) {
+			break;
+		}
+
+		qsort(samples, NUM_ITERS, sizeof(samples[0]), comp);
+		for (i = 0; i < NUM_ITERS; i++) {
+			sum += samples[i];
+		}
+		printf("batch %3d: min %9.2f  p50 %9.2f  p99 %9.2f  max %9.2f  mean %9.2f us\n",
+		       batchsize, samples[0], samples[NUM_ITERS / 2],
+		       samples[(NUM_ITERS * 99) / 100], samples[NUM_ITERS - 1], sum / NUM_ITERS);
+	}
+
+	printf("loop stopped at run %d of %d (iter %d of %d)\n", run, NUM_RUNS, iter, NUM_ITERS);
+	printf(failed ? "FAIL\n" : "PASS\n");
 }
 
 static int

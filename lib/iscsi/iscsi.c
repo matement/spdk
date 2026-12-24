@@ -80,6 +80,8 @@ spdk_arc4random(void)
 	r = (r1 << 16) | r2;
 	return r;
 }
+#else
+#define spdk_arc4random arc4random
 #endif /* SPDK_CONFIG_HAVE_ARC4RANDOM */
 
 static void
