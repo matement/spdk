@@ -605,11 +605,25 @@ hello_world(void)
 		int error = gpu_read_host(&q, &bad, &elapsed2, batchsize);
 		printf("after bad:   error=%d tail=%u head=%u\n", error, q.sq_tail, q.cq_head);
 		
-		
+		printf("---------- batch tests start----------\n");
 		memset(batch_buff, 0x66, want);
 		qargs_t good = {6001, gpu_batch_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1};
 		error = gpu_read_host(&q, &good, &elapsed2, batchsize);
 		printf("after good:   error=%d tail=%u head=%u\n", error, q.sq_tail, q.cq_head);
+		printf("---------- batch tests end ----------\n");
+
+		printf("---------- cid error test start ----------\n");
+
+		q.phase ^= 1;
+		bad = (qargs_t){7001, gpu_batch_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1};
+		error = gpu_read_host(&q, &bad, &elapsed2, batchsize);
+		printf("bad cid=%lu:   error=%d tail=%u head=%u\n", bad.cid, error, q.sq_tail, q.cq_head);
+		bad = (qargs_t){8001, gpu_batch_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1};
+		error = gpu_read_host(&q, &bad, &elapsed2, batchsize);
+		printf("bad cid=%lu:   error=%d tail=%u head=%u\n", bad.cid, error, q.sq_tail, q.cq_head);
+
+		printf("---------- cid error test end ----------\n");
+		usleep(100000);
 
 		spdk_free(batch_buff);
 		spdk_free(ref_buff);
