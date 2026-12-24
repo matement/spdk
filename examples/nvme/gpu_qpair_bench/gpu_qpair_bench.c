@@ -1,0 +1,472 @@
+/*   SPDX-License-Identifier: BSD-3-Clause
+ *   Copyright (C) 2016 Intel Corporation.
+ *   All rights reserved.
+ */
+
+#include "spdk/config.h"
+#include "spdk/stdinc.h"
+
+#include "spdk/nvme.h"
+#include "spdk_internal/nvme_util.h"
+#include "spdk/vmd.h"
+#include "spdk/env.h"
+#include "spdk/string.h"
+#include "spdk/log.h"
+#include "spdk_internal/gpu_qpair.h"
+
+#define MAX_BATCH 255
+#define SLOT_STRIDE 4096
+
+struct ctrlr_entry {
+	struct spdk_nvme_ctrlr		*ctrlr;
+	TAILQ_ENTRY(ctrlr_entry)	link;
+	char				name[1024];
+};
+
+struct ns_entry {
+	struct spdk_nvme_ctrlr	*ctrlr;
+	struct spdk_nvme_ns	*ns;
+	TAILQ_ENTRY(ns_entry)	link;
+	struct spdk_nvme_qpair	*qpair;
+};
+
+static TAILQ_HEAD(, ctrlr_entry) g_controllers = TAILQ_HEAD_INITIALIZER(g_controllers);
+static TAILQ_HEAD(, ns_entry) g_namespaces = TAILQ_HEAD_INITIALIZER(g_namespaces);
+static struct spdk_nvme_transport_id g_trid = {};
+
+static bool g_vmd = false;
+
+int comp(const void *a, const void *b);
+
+static void
+register_ns(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
+{
+	struct ns_entry *entry;
+
+	if (!spdk_nvme_ns_is_active(ns)) {
+		return;
+	}
+
+	entry = malloc(sizeof(struct ns_entry));
+	if (entry == NULL) {
+		perror("ns_entry malloc");
+		exit(1);
+	}
+
+	entry->ctrlr = ctrlr;
+	entry->ns = ns;
+	TAILQ_INSERT_TAIL(&g_namespaces, entry, link);
+
+	printf("  Namespace ID: %d size: %juGB\n", spdk_nvme_ns_get_id(ns),
+	       spdk_nvme_ns_get_size(ns) / 1000000000);
+}
+
+int
+comp(const void *a, const void *b)
+{
+	double x = *(const double *)a;
+	double y = *(const double *)b;
+
+	if (x < y) {
+		return -1;
+	}
+	if (x > y) {
+		return 1;
+	}
+	return 0;
+}
+
+static void
+cmp_read_complete(void *arg, const struct spdk_nvme_cpl *completion)
+{
+	int *state = arg;
+	*state = spdk_nvme_cpl_is_error(completion) ? 2 : 1;
+}
+
+static int
+spdk_read_blocks(struct ns_entry *ns_entry, void *buf, uint64_t lba, uint32_t nblocks)
+{
+	int state = 0;
+	int rc = spdk_nvme_ns_cmd_read(ns_entry->ns, ns_entry->qpair, buf, lba, nblocks,
+				       cmp_read_complete, &state, 0);
+	if (rc != 0) {
+		return rc;
+	}
+	while (state == 0) {
+		spdk_nvme_qpair_process_completions(ns_entry->qpair, 0);
+	}
+	return state == 1 ? 0 : -1;
+}
+
+static int
+spdk_write_blocks(struct ns_entry *ns_entry, void *buf, uint64_t lba, uint32_t nblocks)
+{
+	int state = 0;
+	int rc = spdk_nvme_ns_cmd_write(ns_entry->ns, ns_entry->qpair, buf, lba, nblocks,
+					cmp_read_complete, &state, 0);
+	if (rc != 0) {
+		return rc;
+	}
+	while (state == 0) {
+		spdk_nvme_qpair_process_completions(ns_entry->qpair, 0);
+	}
+	return state == 1 ? 0 : -1;
+}
+
+static void
+run_benchmark(struct gpu_qpair *q, void *batch_buff, void *ref_buff, uint64_t batch_phys,
+	      uint32_t nsid, uint32_t ss)
+{
+
+}
+
+static int
+prepare_data(struct ns_entry *ns_entry, void *ref_buff, uint32_t ss)
+{
+	void *wbuf;
+	int i, a, b;
+
+	wbuf = spdk_zmalloc(ss, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
+	if (wbuf == NULL) {
+		printf("pattern buffer alloc failed\n");
+		return -1;
+	}
+
+	for (i = 1; i < MAX_BATCH; i++) {
+		memset(wbuf, 0x10 + i, ss);
+		if (spdk_write_blocks(ns_entry, wbuf, i, 1) != 0) {
+			printf("pattern write %d failed\n", i);
+			spdk_free(wbuf);
+			return -1;
+		}
+	}
+	spdk_free(wbuf);
+
+	memset(ref_buff, 0x77, (size_t)MAX_BATCH * SLOT_STRIDE);
+	for (i = 0; i < MAX_BATCH; i++) {
+		if (spdk_read_blocks(ns_entry, (char *)ref_buff + i * SLOT_STRIDE, i, 1) != 0) {
+			printf("reference read %d failed\n", i);
+			return -1;
+		}
+	}
+
+	for (a = 0; a < MAX_BATCH; a++) {
+		for (b = a + 1; b < MAX_BATCH; b++) {
+			if (memcmp((char *)ref_buff + a * SLOT_STRIDE, (char *)ref_buff + b * SLOT_STRIDE, ss) == 0) {
+				printf("LBA %d and LBA %d are identical\n", a, b);
+				return -1;
+			}
+		}
+	}
+
+	return 0;
+}
+
+static void
+bench(void)
+{
+	struct ns_entry		*ns_entry;
+	struct gpu_qpair	q;
+	struct spdk_nvme_qpair	*gpu_qp;
+	void			*batch_buff;
+	void			*ref_buff;
+	uint64_t		want;
+	uint64_t		buffersize;
+	uint64_t		batch_phys;
+	uint32_t		ss;
+	uint32_t		nsid;
+	int			rc;
+
+	TAILQ_FOREACH(ns_entry, &g_namespaces, link) {
+		ns_entry->qpair = spdk_nvme_ctrlr_alloc_io_qpair(ns_entry->ctrlr, NULL, 0);
+		if (ns_entry->qpair == NULL) {
+			printf("ERROR: spdk_nvme_ctrlr_alloc_io_qpair() failed\n");
+			return;
+		}
+
+		gpu_qp = spdk_nvme_ctrlr_alloc_io_qpair(ns_entry->ctrlr, NULL, 0);
+		if (gpu_qp == NULL) {
+			printf("ERROR: second qpair allocation failed\n");
+			spdk_nvme_ctrlr_free_io_qpair(ns_entry->qpair);
+			return;
+		}
+
+		memset(&q, 0, sizeof(q));
+		rc = gpu_qpair_fill(gpu_qp, &q);
+		if (rc != 0) {
+			printf("gpu_qpair_fill failed: %d\n", rc);
+			goto free_qpairs;
+		}
+		q.ns = spdk_nvme_ns_get_num_sectors(ns_entry->ns);
+
+		rc = translate_to_gpu(&q);
+		if (rc != 0) {
+			printf("translate_to_gpu failed: %d\n", rc);
+			goto free_qpairs;
+		}
+
+		nsid = spdk_nvme_ns_get_id(ns_entry->ns);
+		ss = spdk_nvme_ns_get_sector_size(ns_entry->ns);
+		if (ss > SLOT_STRIDE) {
+			printf("sector size %u larger than slot stride %u\n", ss, SLOT_STRIDE);
+			goto free_qpairs;
+		}
+
+		want = (uint64_t)MAX_BATCH * SLOT_STRIDE;
+		buffersize = want;
+		batch_buff = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
+		ref_buff = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
+		if (batch_buff == NULL || ref_buff == NULL) {
+			printf("batch alloc failed\n");
+			goto free_buffers;
+		}
+
+		batch_phys = spdk_vtophys(batch_buff, &buffersize);
+		if (batch_phys == SPDK_VTOPHYS_ERROR || buffersize < want) {
+			printf("batch_buff not physically contiguous (got %" PRIu64 " of %" PRIu64 ")\n",
+			       buffersize, want);
+			goto free_buffers;
+		}
+
+		if (prepare_data(ns_entry, ref_buff, ss) != 0) {
+			goto free_buffers;
+		}
+
+		run_benchmark(&q, batch_buff, ref_buff, batch_phys, nsid, ss);
+
+free_buffers:
+		spdk_free(batch_buff);
+		spdk_free(ref_buff);
+		memset((void *)q.cpl, 0, q.size * sizeof(q.cpl[0]));
+free_qpairs:
+		spdk_nvme_ctrlr_free_io_qpair(gpu_qp);
+		spdk_nvme_ctrlr_free_io_qpair(ns_entry->qpair);
+	}
+}
+
+static bool
+probe_cb(void *cb_ctx, const struct spdk_nvme_transport_id *trid,
+	 struct spdk_nvme_ctrlr_opts *opts)
+{
+	printf("Attaching to %s\n", trid->traddr);
+
+	return true;
+}
+
+static void
+attach_cb(void *cb_ctx, const struct spdk_nvme_transport_id *trid,
+	  struct spdk_nvme_ctrlr *ctrlr, const struct spdk_nvme_ctrlr_opts *opts)
+{
+	int nsid;
+	struct ctrlr_entry *entry;
+	struct spdk_nvme_ns *ns;
+	const struct spdk_nvme_ctrlr_data *cdata;
+
+	entry = malloc(sizeof(struct ctrlr_entry));
+	if (entry == NULL) {
+		perror("ctrlr_entry malloc");
+		exit(1);
+	}
+
+	printf("Attached to %s\n", trid->traddr);
+
+	cdata = spdk_nvme_ctrlr_get_data(ctrlr);
+
+	snprintf(entry->name, sizeof(entry->name), "%-20.20s (%-20.20s)", cdata->mn, cdata->sn);
+
+	entry->ctrlr = ctrlr;
+	TAILQ_INSERT_TAIL(&g_controllers, entry, link);
+
+	for (nsid = spdk_nvme_ctrlr_get_first_active_ns(ctrlr); nsid != 0;
+	     nsid = spdk_nvme_ctrlr_get_next_active_ns(ctrlr, nsid)) {
+		ns = spdk_nvme_ctrlr_get_ns(ctrlr, nsid);
+		if (ns == NULL) {
+			continue;
+		}
+		register_ns(ctrlr, ns);
+	}
+}
+
+static void
+cleanup(void)
+{
+	struct ns_entry *ns_entry, *tmp_ns_entry;
+	struct ctrlr_entry *ctrlr_entry, *tmp_ctrlr_entry;
+	struct spdk_nvme_detach_ctx *detach_ctx = NULL;
+
+	TAILQ_FOREACH_SAFE(ns_entry, &g_namespaces, link, tmp_ns_entry) {
+		TAILQ_REMOVE(&g_namespaces, ns_entry, link);
+		free(ns_entry);
+	}
+
+	TAILQ_FOREACH_SAFE(ctrlr_entry, &g_controllers, link, tmp_ctrlr_entry) {
+		TAILQ_REMOVE(&g_controllers, ctrlr_entry, link);
+		spdk_nvme_detach_async(ctrlr_entry->ctrlr, &detach_ctx);
+		free(ctrlr_entry);
+	}
+
+	if (detach_ctx) {
+		spdk_nvme_detach_poll(detach_ctx);
+	}
+}
+
+static void
+usage(const char *program_name)
+{
+	printf("%s [options]", program_name);
+	printf("\n");
+	printf("options:\n");
+	printf("\t-d, --hugemem-size <MB>     DPDK huge memory size in MB\n");
+	printf("\t-g, --mem-single-seg        use single file descriptor for DPDK memory segments\n");
+	printf("\t-i, --shmem-grp-id <id>     shared memory group ID\n");
+	spdk_nvme_transport_id_usage(stdout, 0);
+	printf("\t-V, --enable-vmd            enable VMD enumeration\n");
+	spdk_log_usage(stdout, "\t-L");
+	printf("\t-h, --help                  show this usage\n");
+	printf("\t--iova-mode <mode>          specify DPDK IOVA mode: va|pa\n");
+}
+
+#define BENCH_GETOPT_SHORT "d:ghi:r:L:V"
+
+static const struct option g_bench_cmdline_opts[] = {
+#define BENCH_HUGEMEM_SIZE	'd'
+	{"hugemem-size", required_argument, NULL, BENCH_HUGEMEM_SIZE},
+#define BENCH_MEM_SINGLE_SEG	'g'
+	{"mem-single-seg", no_argument, NULL, BENCH_MEM_SINGLE_SEG},
+#define BENCH_HELP		'h'
+	{"help", no_argument, NULL, BENCH_HELP},
+#define BENCH_SHMEM_GROUP_ID	'i'
+	{"shmem-grp-id", required_argument, NULL, BENCH_SHMEM_GROUP_ID},
+#define BENCH_TRANSPORT		'r'
+	{"transport", required_argument, NULL, BENCH_TRANSPORT},
+#define BENCH_LOG_FLAG		'L'
+	{"logflag", required_argument, NULL, BENCH_LOG_FLAG},
+#define BENCH_ENABLE_VMD	'V'
+	{"enable-vmd", no_argument, NULL, BENCH_ENABLE_VMD},
+#define BENCH_IOVA_MODE		256
+	{"iova-mode", required_argument, NULL, BENCH_IOVA_MODE},
+	{0, 0, 0, 0}
+};
+
+static int
+parse_args(int argc, char **argv, struct spdk_env_opts *env_opts)
+{
+	int op, long_idx, rc;
+
+	spdk_nvme_trid_populate_transport(&g_trid, SPDK_NVME_TRANSPORT_PCIE);
+	snprintf(g_trid.subnqn, sizeof(g_trid.subnqn), "%s", SPDK_NVMF_DISCOVERY_NQN);
+
+	while ((op = getopt_long(argc, argv, BENCH_GETOPT_SHORT, g_bench_cmdline_opts, &long_idx)) != -1) {
+		switch (op) {
+		case BENCH_ENABLE_VMD:
+#ifndef SPDK_CONFIG_VMD
+			fprintf(stderr, "%s -V requires CONFIG_VMD=y\n", argv[0]);
+			usage(argv[0]);
+			g_vmd = false;
+			return 1;
+#else
+			g_vmd = true;
+#endif
+			break;
+		case BENCH_SHMEM_GROUP_ID:
+			env_opts->shm_id = spdk_strtol(optarg, 10);
+			if (env_opts->shm_id < 0) {
+				fprintf(stderr, "Invalid shared memory ID\n");
+				return env_opts->shm_id;
+			}
+			break;
+		case BENCH_MEM_SINGLE_SEG:
+			env_opts->hugepage_single_segments = true;
+			break;
+		case BENCH_TRANSPORT:
+			if (spdk_nvme_transport_id_parse(&g_trid, optarg) != 0) {
+				fprintf(stderr, "Error parsing transport address\n");
+				return 1;
+			}
+			break;
+		case BENCH_HUGEMEM_SIZE:
+			env_opts->mem_size = spdk_strtol(optarg, 10);
+			if (env_opts->mem_size < 0) {
+				fprintf(stderr, "Invalid DPDK memory size\n");
+				return env_opts->mem_size;
+			}
+			break;
+		case BENCH_LOG_FLAG:
+			rc = spdk_log_set_flag(optarg);
+			if (rc < 0) {
+				fprintf(stderr, "unknown flag\n");
+				usage(argv[0]);
+				exit(EXIT_FAILURE);
+			}
+#ifdef DEBUG
+			spdk_log_set_print_level(SPDK_LOG_DEBUG);
+#endif
+			break;
+		case BENCH_HELP:
+			usage(argv[0]);
+			exit(EXIT_SUCCESS);
+		case BENCH_IOVA_MODE:
+			env_opts->iova_mode = optarg;
+			break;
+		default:
+			usage(argv[0]);
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+int
+main(int argc, char **argv)
+{
+	int rc;
+	struct spdk_env_opts opts;
+
+	opts.opts_size = sizeof(opts);
+	spdk_env_opts_init(&opts);
+	rc = parse_args(argc, argv, &opts);
+	if (rc != 0) {
+		return rc;
+	}
+
+	opts.name = "gpu_qpair_bench";
+	if (spdk_env_init(&opts) < 0) {
+		fprintf(stderr, "Unable to initialize SPDK env\n");
+		return 1;
+	}
+
+	printf("Initializing NVMe Controllers\n");
+#ifdef SPDK_CONFIG_VMD
+	if (g_vmd && spdk_vmd_init()) {
+		fprintf(stderr, "Failed to initialize VMD."
+			" Some NVMe devices can be unavailable.\n");
+	}
+#endif
+	rc = spdk_nvme_probe(&g_trid, NULL, probe_cb, attach_cb, NULL);
+	if (rc != 0) {
+		fprintf(stderr, "spdk_nvme_probe() failed\n");
+		rc = 1;
+		goto exit;
+	}
+
+	if (TAILQ_EMPTY(&g_controllers)) {
+		fprintf(stderr, "no NVMe controllers found\n");
+		rc = 1;
+		goto exit;
+	}
+
+	printf("Initialization complete.\n");
+	bench();
+
+exit:
+	fflush(stdout);
+	cleanup();
+#ifdef SPDK_CONFIG_VMD
+	if (g_vmd) {
+		spdk_vmd_fini();
+	}
+#endif
+	spdk_env_fini();
+	return rc;
+}

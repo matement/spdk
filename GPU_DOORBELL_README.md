@@ -52,6 +52,7 @@ printf("cudaHostGetDevicePointer: %s -> %p\n", cudaGetErrorString(err), (void *)
 - `lib/nvme/gpu_qpair.cu` defines `gpu_qpair_fill`, `gpu_read_one_host`, `translate_to_gpu`, `gpu_read_one` and `gpu_complete_one`. Only `gpu_mmio_write`, `gpu_qpair_fill`, `gpu_read_one_host` and `translate_to_gpu` have plain C symbol names; `gpu_read_one` and `gpu_complete_one` are C++-mangled (`_Z12gpu_read_one9gpu_qpairtmm`, `_Z16gpu_complete_one9gpu_qpairt`). Any C caller of the mangled ones needs `extern "C"` on the declaration and definition, or an undefined reference results.
 - The SQ and CQ are registered with `cudaHostRegister` with the messages `gpu_qpair: cudaHostRegister(SQ) failed: %s` and `(CQ)`. SQ/CQ are normal host DMA memory (use the mapped flag, not `cudaHostRegisterIoMemory`, which is for BAR MMIO only).
 - Test program: `examples/nvme/gpu_qpair_test/gpu_qpair_test.c` (steps under "5. Run gpu_qpair_test"). It ran fine on the Lexar on Nov 12.
+- Benchmark program: `examples/nvme/gpu_qpair_bench/gpu_qpair_bench.c` (steps under "6. Run gpu_qpair_bench"). Setup only for now; `run_benchmark()` is empty.
 
 ## The three bugs it took to get here
 
@@ -299,6 +300,55 @@ Always pass `-r`, so it can't probe other devices.
 | `sct`/`sc` not 0 | The drive returned an NVMe error for the read (e.g. a bad data address). |
 | `iteration N: wrong data ... (tail= head= phase=)` | Data or completion mismatch at iteration N. Compare `tail`, `head` and `phase` against the queue `size=`; a failure near the queue size points at wrap-around handling. |
 | `Xid 31 ... faulted @ 0x0` | The GPU used a NULL pointer: a registration failed earlier. |
+
+### 6. Run gpu_qpair_bench
+
+`examples/nvme/gpu_qpair_bench/gpu_qpair_bench.c` is the setup part of `gpu_qpair_test` without the tests, with an empty `run_benchmark()` where the benchmark goes. What it does, in order:
+
+1. Attaches the controller and allocates two I/O qpairs: a normal one and a second one for the GPU.
+2. `gpu_qpair_fill`, sets `q.ns` to the namespace's sector count, then `translate_to_gpu`.
+3. Allocates the batch and reference buffers, 255 slots of 4096 bytes each, and checks that the batch buffer is physically contiguous (`spdk_vtophys`).
+4. Through the normal qpair, writes a different byte pattern (`0x10 + i`) to each of LBAs 1–254, reads LBAs 0–254 into the reference buffer (one per 4096-byte slot) and checks that no two blocks are identical.
+5. Calls `run_benchmark(&q, batch_buff, ref_buff, batch_phys, nsid, sector_size)`.
+6. Frees the buffers, clears the CQ (without this it segfaults on exit) and frees both qpairs.
+
+It overwrites LBAs 1–254 of the drive, so only run it on a disposable drive.
+
+**LBA 0 is not written.** Its pattern byte wraps, so LBA 240 gets `0x00`. If LBA 0 is all zeros (e.g. a freshly wiped drive) step 4 fails with `LBA 0 and LBA 240 are identical`. Running `gpu_qpair_test` or `hello_world` once puts `Hello world!` in LBA 0 and avoids this.
+
+Build and copy:
+
+```
+make -C examples/nvme/gpu_qpair_bench CUDA_ARCH=75
+ldd build/examples/gpu_qpair_bench | grep -E "home1|not found"
+\cp -f build/examples/gpu_qpair_bench /tmp/mmentolli-spdk/
+```
+
+Run (the drive must already be bound, see steps 1 and 2; keep `sudo dmesg -w` open in another terminal):
+
+```
+cd /tmp/mmentolli-spdk
+sudo ./gpu_qpair_bench -r 'trtype:PCIe traddr:0000:19:00.0'
+```
+
+Always pass `-r`, so it can't probe other devices.
+
+**Pass criteria (setup only; the benchmark output depends on what `run_benchmark` prints):**
+
+- `Attached to 0000:19:00.0`, then a `Namespace ID` line and `Initialization complete.`
+- None of the error lines below.
+- A clean exit, with no segfault and no `Xid 31` / MMU fault in `dmesg`.
+
+**If it fails:**
+
+| Output | Meaning / where to look |
+|---|---|
+| `gpu_qpair_fill failed: <rc>` / `translate_to_gpu failed: <rc>` | Same as in `gpu_qpair_test` (step 5). |
+| `sector size N larger than slot stride 4096` | Each batch slot is one 4096-byte page; drives with sectors over 4 KiB aren't supported. |
+| `batch alloc failed` | Not enough hugepage memory. Check `grep Huge /proc/meminfo`, or pass `-d <MB>`. |
+| `batch_buff not physically contiguous (got X of Y)` | The 255 × 4 KiB buffer spans non-contiguous hugepages. Try `-g` (single memory segment) or more/larger hugepages. |
+| `pattern write N failed` / `reference read N failed` | The normal (CPU) qpair failed; the problem is not the GPU path. |
+| `LBA A and LBA B are identical` | See "LBA 0 is not written" above. |
 
 ## Open items
 
