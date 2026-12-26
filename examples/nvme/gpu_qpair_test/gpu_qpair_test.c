@@ -612,6 +612,49 @@ hello_world(void)
 		printf("after good:   error=%d tail=%u head=%u\n", error, q.sq_tail, q.cq_head);
 		printf("---------- batch tests end ----------\n");
 
+		/* must run before the cid error test, which leaves the gpu queue dead */
+		printf("---------- WRITE TEST START ----------\n");
+
+		const uint64_t write_lba = 1024;
+		unsigned char *wsrc = gpu_buf;
+		unsigned char *wback = ref_buff;
+		bool write_ok = false;
+
+		/* clear the block through SPDK first, so data left by an earlier run can't pass */
+		memset(wback, 0, ss);
+		if(spdk_write_blocks(ns_entry, wback, write_lba, 1) != 0){
+			printf("clearing LBA %lu failed\n", write_lba);
+		}
+		else{
+			/* known pattern that depends on the byte's position */
+			for(uint32_t b = 0; b < ss; b++){
+				wsrc[b] = (unsigned char)(b * 7 + (b >> 8) + 3);
+			}
+
+			qargs_t writeArgs = {9001, gpu_buf_phys, write_lba, SPDK_NVME_OPC_WRITE, nsid, 1};
+			error = gpu_read_host(&q, &writeArgs, &elapsed2, 1);
+
+			/* poison the read buffer so a read that does nothing can't pass */
+			memset(wback, 0x55, ss);
+			if(error != success){
+				printf("gpu write failed: error=%d\n", error);
+			}
+			else if(spdk_read_blocks(ns_entry, wback, write_lba, 1) != 0){
+				printf("read back of LBA %lu failed\n", write_lba);
+			}
+			else if(memcmp(wsrc, wback, ss) != 0){
+				uint32_t b = 0;
+				while(wsrc[b] == wback[b]) b++;
+				printf("wrong data at byte %u: got %02x, want %02x\n", b, wback[b], wsrc[b]);
+			}
+			else{
+				write_ok = true;
+			}
+		}
+		printf(write_ok ? "PASS\n" : "FAIL\n");
+
+		printf("---------- WRITE TEST END ----------\n");
+
 		printf("---------- cid error test start ----------\n");
 
 		q.phase ^= 1;

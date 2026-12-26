@@ -7,7 +7,7 @@
 #define GPU_POLL_LIMIT 1000000
 /* Byte offset between consecutive commands' buffers in a batch (one page each). */
 #define prpstride 4096
-
+#define write_window (1024 + 8 * 0x1000)
 /* Fill one NVMe submission entry (64B) for a read. */
 __device__ void build_read_cmd(struct spdk_nvme_cmd *c, uint16_t cid,
                                uint64_t prp1, uint64_t lba, uint16_t opc, uint32_t nsid, uint32_t nblock)
@@ -340,7 +340,6 @@ extern "C" int gpu_read_one_host(struct gpu_qpair *q, uint64_t cid, uint64_t prp
  */
 extern "C" int gpu_read_host(struct gpu_qpair *q, qargs_t *qargs, double *elapsed, uint32_t batchsize){
 
-
 	/* ---- argument checks ---- */
 	if(q->cq_dead_flag == 1){
 		printf("the cq is dead. Cannot continue\n");
@@ -351,8 +350,8 @@ extern "C" int gpu_read_host(struct gpu_qpair *q, qargs_t *qargs, double *elapse
 		printf("opc>0xff\n");
 		return driverError;
 	}
-	if(qargs->opc != SPDK_NVME_OPC_READ){
-		printf("opc not read\n");
+	if(qargs->opc != SPDK_NVME_OPC_READ &&	 qargs->opc != SPDK_NVME_OPC_WRITE){
+		printf("opc not read or write\n");
 		return driverError;
 	}
 	if(qargs->nblock<=0){
@@ -363,13 +362,21 @@ extern "C" int gpu_read_host(struct gpu_qpair *q, qargs_t *qargs, double *elapse
 		printf("out of bounds sector\n");
 		return outOfRangeError;
 	}
-	if(qargs->nblock > q->ns-(qargs->lba)){
+	uint64_t total = (uint64_t)batchsize*qargs->nblock;
+
+	if(total > q->ns-(qargs->lba)){
 		printf("not enough boxes left\n");
 		return outOfRangeError;
 	}
 	if(batchsize<1 || batchsize >= q->size){
 		printf("wrong batchsize\n");
 		return outOfRangeError;
+	}
+	if(qargs->opc == SPDK_NVME_OPC_WRITE){
+		if(qargs->lba < 1024 || qargs->lba + total > write_window){
+			printf("write out of bounds\n");
+			return writeOutOfBoundsError;
+		}
 	}
 
 	int *devErrorArray;
