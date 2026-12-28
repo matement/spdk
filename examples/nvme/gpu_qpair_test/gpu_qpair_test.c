@@ -712,7 +712,11 @@ hello_world(void)
 		for(int i = 0; i<itterations; ++i){
 			double elapsed_write = 0;
 			double *elapsed_write_ptr = &elapsed_write;
-			writeArgs = (qargs_t){9101, wsrc_phys, write_lba, SPDK_NVME_OPC_WRITE, nsid, 1};
+			for(int j = 0; j < batchsize; ++j){
+				uint64_t stamp = i * batchsize + j;
+				memcpy(wsrc + j * 0x1000, &stamp, sizeof(stamp));
+			}
+			writeArgs = (qargs_t){(uint64_t)(i * batchsize + 1), wsrc_phys, write_lba, SPDK_NVME_OPC_WRITE, nsid, 1};
 			error = gpu_read_host(&q, &writeArgs, elapsed_write_ptr, batchsize);
 			if(error != success){
 				printf("gpu batch write failed with error %d\n", error);
@@ -720,15 +724,15 @@ hello_world(void)
 			}
 			
 			memset(wback, 0x77, want);
-			for(int i = 0; i < batchsize; i++){
-				unsigned char *w = wsrc + i * 0x1000;
-				unsigned char *r = wback + i * 0x1000;
-				if(spdk_read_blocks(ns_entry, r, write_lba+i, 1)){
-					printf("read back of LBA %lu failed\n", write_lba + i);
+			for(int j = 0; j < batchsize; j++){
+				unsigned char *w = wsrc + j * 0x1000;
+				unsigned char *r = wback + j * 0x1000;
+				if(spdk_read_blocks(ns_entry, r, write_lba+j, 1)){
+					printf("read back of LBA %lu failed\n", write_lba + j);
 					loopflag = 1;
 				}
 				else if(memcmp(w, r, ss) != 0){
-					printf("slot %d wrong: got %02x %02x, want %02x %02x\n", i, r[0], r[1], w[0], w[1]);
+					printf("slot %d wrong: got %02x %02x, want %02x %02x\n", j, r[0], r[1], w[0], w[1]);
 					loopflag = 1;
 				}
 			}
