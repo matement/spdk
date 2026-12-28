@@ -671,11 +671,19 @@ hello_world(void)
 			write_ok = true;
 		}
 		printf(write_ok ? "PASS\n" : "FAIL\n");
+		
+		spdk_free(wsrc);
+		spdk_free(wback);
 
 		printf("---------- WRITE TEST END ----------\n");
 
+
 		printf("---------- MULTITHREAD WRITE TEST START ----------\n");
-		batchsize = 8;
+		batchsize = 254;
+		want = (uint64_t)batchsize * 4096;
+		wsrc = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
+		wback = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
+
 		memset(wsrc, 0x55, want);
 		buffersize = want;
 		wsrc_phys = spdk_vtophys(wsrc, &buffersize);
@@ -695,36 +703,53 @@ hello_world(void)
 		for(int i = 0; i< batchsize; ++i){
 			memset(wsrc + i*0x1000, 0x10 + i, ss);
 		}
-		/*
+
 		memset(elapsed_arr, 0, itterations * sizeof(double));
 		printf("batch start: tail=%u head=%u phase=%u\n", q.sq_tail, q.cq_head, q.phase);
 		loopflag = 0;
 		printf("Batch size = %d\n", batchsize);
-		*/
-
-		writeArgs = (qargs_t){9101, wsrc_phys, write_lba, SPDK_NVME_OPC_WRITE, nsid, 1};
-		error = gpu_read_host(&q, &writeArgs, &elapsed2, batchsize);
-		if(error != success){
-			printf("gpu batch write failed with error %d\n", error);
-			loopflag = 1;
-		}
 		
-		memset(wback, 0x77, want);
-		for(int i = 0; i < batchsize; i++){
-			unsigned char *w = wsrc + i * 0x1000;
-			unsigned char *r = wback + i * 0x1000;
-			if(spdk_read_blocks(ns_entry, r, write_lba+i, 1)){
-				printf("read back of LBA %lu failed\n", write_lba + i);
+		for(int i = 0; i<itterations; ++i){
+			double elapsed_write = 0;
+			double *elapsed_write_ptr = &elapsed_write;
+			writeArgs = (qargs_t){9101, wsrc_phys, write_lba, SPDK_NVME_OPC_WRITE, nsid, 1};
+			error = gpu_read_host(&q, &writeArgs, elapsed_write_ptr, batchsize);
+			if(error != success){
+				printf("gpu batch write failed with error %d\n", error);
 				loopflag = 1;
 			}
-			else if(memcmp(w, r, ss) != 0){
-				printf("slot %d wrong: got %02x %02x, want %02x %02x\n", i, r[0], r[1], w[0], w[1]);
-				loopflag = 1;
+			
+			memset(wback, 0x77, want);
+			for(int i = 0; i < batchsize; i++){
+				unsigned char *w = wsrc + i * 0x1000;
+				unsigned char *r = wback + i * 0x1000;
+				if(spdk_read_blocks(ns_entry, r, write_lba+i, 1)){
+					printf("read back of LBA %lu failed\n", write_lba + i);
+					loopflag = 1;
+				}
+				else if(memcmp(w, r, ss) != 0){
+					printf("slot %d wrong: got %02x %02x, want %02x %02x\n", i, r[0], r[1], w[0], w[1]);
+					loopflag = 1;
+				}
 			}
+			if(i>=10){
+				elapsed_arr[i] = *elapsed_write_ptr;
+			}
+			if(loopflag == 1) break;
 		}
-		if(loopflag == 1) break;
-
 		printf(loopflag == 0 ? "PASS\n" : "FAIL\n");
+
+		if(!loopflag){
+			qsort(elapsed_arr+10, itterations-10, sizeof(double), comp);
+			double *bs = elapsed_arr+10;
+			int bcnt = itterations-10;
+			double bmedian = (bs[bcnt/2-1] + bs[bcnt/2])/2;
+			double bp99 = bs[(bcnt*99)/100];
+			double bmin = bs[0];
+			printf("batch cnt = %d, fastest = %0.2lf microsec, median = %.2lf microsec, 99th%% = %.2lf, median/batchsize = %.2lf microsec\n",
+			       bcnt, bmin, bmedian, bp99, bmedian / batchsize);
+		}
+
 		spdk_free(wsrc);
 		spdk_free(wback);
 		
