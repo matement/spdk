@@ -759,6 +759,18 @@ hello_world(void)
 		
 		printf("---------- MULTITHREAD WRITE TEST END ----------\n");
 
+		printf("---------- FLUSH TEST START ----------\n");
+		if(loopflag){
+			printf("cant do flush\n");
+		}
+		else{
+			qargs_t flushargs = {11001, 0, 0, SPDK_NVME_OPC_FLUSH, 65, 1};
+			error = gpu_read_host(&q, &flushargs, &elapsed2, 1);
+			printf(error == success ? "PASS\n" : "FAIL\n");
+		}
+		printf("---------- FLUSH TEST END ----------\n");
+
+
 
 		memset((void *)q.cpl, 0, q.size * sizeof(q.cpl[0]));
 		 /* ---- [4] NEW: free the GPU's queue pair and buffer ---- */

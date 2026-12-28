@@ -350,8 +350,8 @@ extern "C" int gpu_read_host(struct gpu_qpair *q, qargs_t *qargs, double *elapse
 		printf("opc>0xff\n");
 		return driverError;
 	}
-	if(qargs->opc != SPDK_NVME_OPC_READ &&	 qargs->opc != SPDK_NVME_OPC_WRITE){
-		printf("opc not read or write\n");
+	if(qargs->opc != SPDK_NVME_OPC_READ && qargs->opc != SPDK_NVME_OPC_WRITE && qargs->opc != SPDK_NVME_OPC_FLUSH){
+		printf("opc not read or write or flush\n");
 		return driverError;
 	}
 	if(qargs->nblock<=0){
@@ -376,6 +376,12 @@ extern "C" int gpu_read_host(struct gpu_qpair *q, qargs_t *qargs, double *elapse
 		if(qargs->lba < 1024 || qargs->lba + total > write_window){
 			printf("write out of bounds\n");
 			return writeOutOfBoundsError;
+		}
+	}
+	if(qargs->opc == SPDK_NVME_OPC_FLUSH){
+		if(qargs->lba != 0 || qargs->prp1 != 0 || qargs->nblock != 1 || batchsize != 1){
+			printf("wrong values of arguments when doing flush\n");
+			return flushArgError;
 		}
 	}
 

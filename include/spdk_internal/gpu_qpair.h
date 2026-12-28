@@ -12,7 +12,8 @@ enum errorCodes{
 	cidError = -3,
 	driverError = -4,
 	outOfRangeError = -5,
-	writeOutOfBoundsError = -6
+	writeOutOfBoundsError = -6,
+	flushArgError = -7
 };
 
 typedef struct qargs{
