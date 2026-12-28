@@ -9,7 +9,7 @@
 #define prpstride 4096
 #define write_window (1024 + 8 * 0x1000)
 /* Fill one NVMe submission entry (64B) for a read. */
-__device__ void build_read_cmd(struct spdk_nvme_cmd *c, uint16_t cid,
+__device__ void build_cmd(struct spdk_nvme_cmd *c, uint16_t cid,
                                uint64_t prp1, uint64_t lba, uint16_t opc, uint32_t nsid, uint32_t nblock)
 {
 	
@@ -25,7 +25,7 @@ __device__ void build_read_cmd(struct spdk_nvme_cmd *c, uint16_t cid,
 
 /*
  * GPU kernel (1 thread, launched <<<1, 1>>> by gpu_read_one_host): submit one command
- * at sq_tail and ring the SQ tail doorbell. Batches go through gpu_read_batch instead.
+ * at sq_tail and ring the SQ tail doorbell. Batches go through gpu_submit_batch instead.
  * q is passed by value, so sq_tail is NOT advanced here; the host does it.
  */
 __global__ void gpu_read_one(struct gpu_qpair q, uint16_t cid, uint64_t prp1, uint64_t lba,
@@ -38,7 +38,7 @@ __global__ void gpu_read_one(struct gpu_qpair q, uint16_t cid, uint64_t prp1, ui
 	}
 	struct spdk_nvme_cmd local;
 
-	build_read_cmd(&local, cid, prp1, lba, opc, nsid, nblock);
+	build_cmd(&local, cid, prp1, lba, opc, nsid, nblock);
 	q.cmd[slot] = local;
 
 	slot = (slot+1)%q.size;
@@ -52,7 +52,7 @@ __global__ void gpu_read_one(struct gpu_qpair q, uint16_t cid, uint64_t prp1, ui
  * SQ tail doorbell, once for the whole batch.
  * q is passed by value, so sq_tail is NOT advanced here; the host does it.
  */
-__global__ void gpu_read_batch(struct gpu_qpair q, qargs_t args, int batchsize)
+__global__ void gpu_submit_batch(struct gpu_qpair q, qargs_t args, int batchsize)
 {
 	uint64_t slot = q.sq_tail + threadIdx.x;
 	if(q.cq_dead_flag == 1){
@@ -71,7 +71,7 @@ __global__ void gpu_read_batch(struct gpu_qpair q, qargs_t args, int batchsize)
 	uint32_t nsid = args.nsid;
 
 	/* build in registers, then copy the whole entry into the SQ slot */
-	build_read_cmd(&local, cid, prp1, lba, opc, nsid, nblock);
+	build_cmd(&local, cid, prp1, lba, opc, nsid, nblock);
 	q.cmd[slot%q.size] = local;
 
 	__threadfence_system();		/* SQ entry must be visible to the device before the doorbell */
@@ -334,11 +334,11 @@ extern "C" int gpu_read_one_host(struct gpu_qpair *q, uint64_t cid, uint64_t prp
 
 /*
  * Host entry point: synchronous batch of batchsize reads through the GPU.
- * One gpu_read_batch launch submits all commands, then one gpu_complete_one
+ * One gpu_submit_batch launch submits all commands, then one gpu_complete_one
  * launch per CQE (host advances cq_head/phase between launches, since q is by value).
  * Status errors don't stop the loop; cid mismatch / timeout mark the queue dead.
  */
-extern "C" int gpu_read_host(struct gpu_qpair *q, qargs_t *qargs, double *elapsed, uint32_t batchsize){
+extern "C" int gpu_nvme_host(struct gpu_qpair *q, qargs_t *qargs, double *elapsed, uint32_t batchsize){
 
 	/* ---- argument checks ---- */
 	if(q->cq_dead_flag == 1){
@@ -392,7 +392,7 @@ extern "C" int gpu_read_host(struct gpu_qpair *q, qargs_t *qargs, double *elapse
 	/* both kernels run on the default stream, so complete_one starts after read_one */
 	const auto start = std::chrono::steady_clock::now();
 	int errorcode;
-	gpu_read_batch<<<1, batchsize>>>(*q, (*qargs), batchsize);
+	gpu_submit_batch<<<1, batchsize>>>(*q, (*qargs), batchsize);
 	cudaError_t err = cudaGetLastError();
 
 	if(err != cudaSuccess){

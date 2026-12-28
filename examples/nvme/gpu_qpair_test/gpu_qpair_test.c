@@ -564,7 +564,7 @@ hello_world(void)
 			memset(batch_buff, 0x66, want);
 			double elapsed = 0.0;
 			qargs_t qargs = {(uint64_t)(n * batchsize + 1), gpu_batch_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1};
-			rc = gpu_read_host(&q, &qargs, &elapsed, batchsize);
+			rc = gpu_nvme_host(&q, &qargs, &elapsed, batchsize);
 			if(rc != 0){
 				printf("wrapper failed at %d (tail=%u head=%u phase=%u)\n", n, q.sq_tail, q.cq_head, q.phase);
 				loopflag = 1;
@@ -602,13 +602,13 @@ hello_world(void)
 
 		double elapsed2 = 0.0;
 		qargs_t bad = {5001, gpu_batch_buf_phys, nsectors - (batchsize - 1), SPDK_NVME_OPC_READ, nsid, 1};
-		int error = gpu_read_host(&q, &bad, &elapsed2, batchsize);
+		int error = gpu_nvme_host(&q, &bad, &elapsed2, batchsize);
 		printf("after bad:   error=%d tail=%u head=%u\n", error, q.sq_tail, q.cq_head);
 		
 		printf("---------- batch tests start----------\n");
 		memset(batch_buff, 0x66, want);
 		qargs_t good = {6001, gpu_batch_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1};
-		error = gpu_read_host(&q, &good, &elapsed2, batchsize);
+		error = gpu_nvme_host(&q, &good, &elapsed2, batchsize);
 		printf("after good:   error=%d tail=%u head=%u\n", error, q.sq_tail, q.cq_head);
 		printf("---------- batch tests end ----------\n");
 
@@ -619,10 +619,10 @@ hello_world(void)
 
 		q.phase ^= 1;
 		bad = (qargs_t){7001, gpu_batch_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1};
-		error = gpu_read_host(&q, &bad, &elapsed2, batchsize);
+		error = gpu_nvme_host(&q, &bad, &elapsed2, batchsize);
 		printf("bad cid=%lu:   error=%d tail=%u head=%u\n", bad.cid, error, q.sq_tail, q.cq_head);
 		bad = (qargs_t){8001, gpu_batch_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1};
-		error = gpu_read_host(&q, &bad, &elapsed2, batchsize);
+		error = gpu_nvme_host(&q, &bad, &elapsed2, batchsize);
 		printf("bad cid=%lu:   error=%d tail=%u head=%u\n", bad.cid, error, q.sq_tail, q.cq_head);
 
 		printf("---------- cid error test end ----------\n");
@@ -652,7 +652,7 @@ hello_world(void)
 		}
 
 		qargs_t writeArgs = {9001, wsrc_phys, write_lba, SPDK_NVME_OPC_WRITE, nsid, 1};
-		error = gpu_read_host(&q, &writeArgs, &elapsed2, 1);
+		error = gpu_nvme_host(&q, &writeArgs, &elapsed2, 1);
 
 		memset(wback, 0x55, ss);
 
@@ -717,7 +717,7 @@ hello_world(void)
 				memcpy(wsrc + j * 0x1000, &stamp, sizeof(stamp));
 			}
 			writeArgs = (qargs_t){(uint64_t)(i * batchsize + 1), wsrc_phys, write_lba, SPDK_NVME_OPC_WRITE, nsid, 1};
-			error = gpu_read_host(&q, &writeArgs, elapsed_write_ptr, batchsize);
+			error = gpu_nvme_host(&q, &writeArgs, elapsed_write_ptr, batchsize);
 			if(error != success){
 				printf("gpu batch write failed with error %d\n", error);
 				loopflag = 1;
@@ -765,7 +765,7 @@ hello_world(void)
 		}
 		else{
 			qargs_t flushargs = {11001, 0, 0, SPDK_NVME_OPC_FLUSH, nsid, 1};
-			error = gpu_read_host(&q, &flushargs, &elapsed2, 1);
+			error = gpu_nvme_host(&q, &flushargs, &elapsed2, 1);
 			printf(error == success ? "PASS\n" : "FAIL\n");
 		}
 		printf("---------- FLUSH TEST END ----------\n");
