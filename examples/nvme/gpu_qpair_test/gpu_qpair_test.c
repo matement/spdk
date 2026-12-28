@@ -764,7 +764,7 @@ hello_world(void)
 			printf("cant do flush\n");
 		}
 		else{
-			qargs_t flushargs = {11001, 0, 0, SPDK_NVME_OPC_FLUSH, 65, 1};
+			qargs_t flushargs = {11001, 0, 0, SPDK_NVME_OPC_FLUSH, nsid, 1};
 			error = gpu_read_host(&q, &flushargs, &elapsed2, 1);
 			printf(error == success ? "PASS\n" : "FAIL\n");
 		}
