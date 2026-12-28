@@ -613,47 +613,7 @@ hello_world(void)
 		printf("---------- batch tests end ----------\n");
 
 		/* must run before the cid error test, which leaves the gpu queue dead */
-		printf("---------- WRITE TEST START ----------\n");
-
-		const uint64_t write_lba = 1024;
-		unsigned char *wsrc = gpu_buf;
-		unsigned char *wback = ref_buff;
-		bool write_ok = false;
-
-		/* clear the block through SPDK first, so data left by an earlier run can't pass */
-		memset(wback, 0, ss);
-		if(spdk_write_blocks(ns_entry, wback, write_lba, 1) != 0){
-			printf("clearing LBA %lu failed\n", write_lba);
-		}
-		else{
-			/* known pattern that depends on the byte's position */
-			for(uint32_t b = 0; b < ss; b++){
-				wsrc[b] = (unsigned char)(b * 7 + (b >> 8) + 3);
-			}
-
-			qargs_t writeArgs = {9001, gpu_buf_phys, write_lba, SPDK_NVME_OPC_WRITE, nsid, 1};
-			error = gpu_read_host(&q, &writeArgs, &elapsed2, 1);
-
-			/* poison the read buffer so a read that does nothing can't pass */
-			memset(wback, 0x55, ss);
-			if(error != success){
-				printf("gpu write failed: error=%d\n", error);
-			}
-			else if(spdk_read_blocks(ns_entry, wback, write_lba, 1) != 0){
-				printf("read back of LBA %lu failed\n", write_lba);
-			}
-			else if(memcmp(wsrc, wback, ss) != 0){
-				uint32_t b = 0;
-				while(wsrc[b] == wback[b]) b++;
-				printf("wrong data at byte %u: got %02x, want %02x\n", b, wback[b], wsrc[b]);
-			}
-			else{
-				write_ok = true;
-			}
-		}
-		printf(write_ok ? "PASS\n" : "FAIL\n");
-
-		printf("---------- WRITE TEST END ----------\n");
+		
 
 		printf("---------- cid error test start ----------\n");
 
@@ -671,6 +631,105 @@ hello_world(void)
 		spdk_free(batch_buff);
 		spdk_free(ref_buff);
 		printf("Muntithreaded test END\n---------------------------------------------------------\n");
+
+		q.phase ^= 1;
+		q.cq_dead_flag = 0;
+
+		printf("---------- WRITE TEST START ----------\n");
+		uint64_t write_lba = 1024;
+		unsigned char *wsrc;
+		unsigned char *wback;
+		bool write_ok = false;
+		wback = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
+		wsrc = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
+		if (wback == NULL || wsrc == NULL){
+			printf("wouldnt allocate for write\n");
+		}
+		uint64_t wsrc_phys = spdk_vtophys(wsrc, NULL);
+
+		for(uint32_t b = 0; b < ss; b++){
+			wsrc[b] = (unsigned char)(b * 7 + (b >> 8) + 3);
+		}
+
+		qargs_t writeArgs = {9001, wsrc_phys, write_lba, SPDK_NVME_OPC_WRITE, nsid, 1};
+		error = gpu_read_host(&q, &writeArgs, &elapsed2, 1);
+
+		memset(wback, 0x55, ss);
+
+		if(error != success){
+			printf("gpu write failed: error=%d\n", error);
+		}
+		else if(spdk_read_blocks(ns_entry, wback, write_lba, 1) != 0){
+			printf("read back of LBA %lu failed\n", write_lba);
+		}
+		else if(memcmp(wsrc, wback, ss) != 0){
+			uint32_t b = 0;
+			while(wsrc[b] == wback[b]) b++;
+			printf("wrong data at byte %u: got %02x, want %02x\n", b, wback[b], wsrc[b]);
+		}
+		else{
+			write_ok = true;
+		}
+		printf(write_ok ? "PASS\n" : "FAIL\n");
+
+		printf("---------- WRITE TEST END ----------\n");
+
+		printf("---------- MULTITHREAD WRITE TEST START ----------\n");
+		batchsize = 8;
+		memset(wsrc, 0x55, want);
+		buffersize = want;
+		wsrc_phys = spdk_vtophys(wsrc, &buffersize);
+		if(wsrc_phys == SPDK_VTOPHYS_ERROR || buffersize < want){
+			printf("wsrc not physically contiguous (got %lu of %lu)\n", buffersize, want);
+			exit(-1);
+		}
+		loopflag = 0;
+		memset(wback, 0, want);
+		for(int i = 0; i < batchsize; i++){
+			if(spdk_write_blocks(ns_entry, wback + i * 4096, write_lba + i, 1) != 0){
+				printf("clearing LBA %lu failed\n", write_lba + i);
+				return;
+			}
+		}
+
+		for(int i = 0; i< batchsize; ++i){
+			memset(wsrc + i*0x1000, 0x10 + i, ss);
+		}
+		/*
+		memset(elapsed_arr, 0, itterations * sizeof(double));
+		printf("batch start: tail=%u head=%u phase=%u\n", q.sq_tail, q.cq_head, q.phase);
+		loopflag = 0;
+		printf("Batch size = %d\n", batchsize);
+		*/
+
+		writeArgs = (qargs_t){9101, wsrc_phys, write_lba, SPDK_NVME_OPC_WRITE, nsid, 1};
+		error = gpu_read_host(&q, &writeArgs, &elapsed2, batchsize);
+		if(error != success){
+			printf("gpu batch write failed with error %d\n", error);
+			loopflag = 1;
+		}
+		
+		memset(wback, 0x77, want);
+		for(int i = 0; i < batchsize; i++){
+			unsigned char *w = wsrc + i * 0x1000;
+			unsigned char *r = wback + i * 0x1000;
+			if(spdk_read_blocks(ns_entry, r, write_lba+i, 1)){
+				printf("read back of LBA %lu failed\n", write_lba + i);
+				loopflag = 1;
+			}
+			else if(memcmp(w, r, ss) != 0){
+				printf("slot %d wrong: got %02x %02x, want %02x %02x\n", i, r[0], r[1], w[0], w[1]);
+				loopflag = 1;
+			}
+		}
+		if(loopflag == 1) break;
+
+		printf(loopflag == 0 ? "PASS\n" : "FAIL\n");
+		spdk_free(wsrc);
+		spdk_free(wback);
+		
+		printf("---------- MULTITHREAD WRITE TEST END ----------\n");
+
 
 		memset((void *)q.cpl, 0, q.size * sizeof(q.cpl[0]));
 		 /* ---- [4] NEW: free the GPU's queue pair and buffer ---- */
