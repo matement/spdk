@@ -309,16 +309,17 @@ Always pass `-r`, so it can't probe other devices.
 
 ### 6. Run gpu_qpair_bench
 
-`examples/nvme/gpu_qpair_bench/gpu_qpair_bench.c` is the setup part of `gpu_qpair_test` without the tests, plus a read benchmark in `run_benchmark()`. What it does, in order:
+`examples/nvme/gpu_qpair_bench/gpu_qpair_bench.c` is the setup part of `gpu_qpair_test` without the tests, plus a read and a write benchmark in `run_benchmark()`. What it does, in order:
 
 1. Attaches the controller and allocates two I/O qpairs: a normal one and a second one for the GPU.
 2. `gpu_qpair_fill`, sets `q.ns` to the namespace's sector count, then `translate_to_gpu`.
 3. Allocates the batch and reference buffers, 255 slots of 4096 bytes each, and checks that the batch buffer is physically contiguous (`spdk_vtophys`).
 4. Through the normal qpair, writes a different byte pattern (`0x10 + i`) to each of LBAs 1–254, reads LBAs 0–254 into the reference buffer (one per 4096-byte slot) and checks that no two blocks are identical.
 5. `run_benchmark()` does 5000 warm-up batches of 64 reads, then 1000 timed batches for each of 13 batch sizes (1 to 255). Every read is compared with the reference buffer. It prints min, p50, p99, max and mean in µs per batch size.
-6. Frees the buffers, clears the CQ (without this it segfaults on exit) and frees both qpairs.
+6. The same again for GPU writes at LBA 1024. Every block gets a unique stamp, and the CPU reads it back and compares it. Each timed batch is followed by a GPU flush (none in the warm-up), so there are two lines per batch size: `batch N` is the write only, `batch+flush N` is write + flush. The read back is not timed, but it makes this part slower to run than the reads.
+7. Frees the buffers, clears the CQ (without this it segfaults on exit) and frees both qpairs.
 
-It overwrites LBAs 1–254 of the drive, so only run it on a disposable drive.
+It overwrites LBAs 1–254 and 1024–1278 of the drive, so only run it on a disposable drive.
 
 **LBA 0 is not written.** Its pattern byte wraps, so LBA 240 gets `0x00`. If LBA 0 is all zeros (e.g. a freshly wiped drive) step 4 fails with `LBA 0 and LBA 240 are identical`. Running `gpu_qpair_test` or `hello_world` once puts `Hello world!` in LBA 0 and avoids this.
 
@@ -342,7 +343,7 @@ Always pass `-r`, so it can't probe other devices.
 **Pass criteria:**
 
 - `Attached to 0000:19:00.0`, then a `Namespace ID` line and `Initialization complete.`
-- 13 `batch N: min ... mean ... us` lines, then `loop stopped at run 13 of 13` and `PASS`.
+- 13 `batch N: min ... mean ... us` lines, then `loop stopped at run 13 of 13` and `PASS`, once under `READ BENCHMARK` and once under `WRITE BENCHMARK` (which also has 13 `batch+flush N` lines).
 - None of the error lines below.
 - A clean exit, with no segfault and no `Xid 31` / MMU fault in `dmesg`.
 

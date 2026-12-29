@@ -685,7 +685,10 @@ hello_world(void)
 		want = (uint64_t)batchsize * 4096;
 		wsrc = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
 		wback = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
-
+		if(wsrc == NULL || wback == NULL){
+			printf("Couldnt allocate for the write test");
+			goto troublesolve;
+		}
 		memset(wsrc, 0x55, want);
 		buffersize = want;
 		wsrc_phys = spdk_vtophys(wsrc, &buffersize);
@@ -772,8 +775,7 @@ hello_world(void)
 		}
 		printf("---------- FLUSH TEST END ----------\n");
 
-
-
+troublesolve:
 		memset((void *)host_cpl, 0, q.size * sizeof(q.cpl[0]));
 		 /* ---- [4] NEW: free the GPU's queue pair and buffer ---- */
                 spdk_nvme_ctrlr_free_io_qpair(gpu_qp);

@@ -16,6 +16,7 @@
 
 #define MAX_BATCH 255
 #define SLOT_STRIDE 4096
+#define WRITE_LBA 1024	/* first LBA gpu_io_host allows writes to */
 
 struct ctrlr_entry {
 	struct spdk_nvme_ctrlr		*ctrlr;
@@ -162,41 +163,145 @@ run_batches(struct gpu_qpair *q, void *batch_buff, void *ref_buff, uint64_t batc
 	return failed;
 }
 
+/* Same as run_batches, but the GPU writes batch_buff to WRITE_LBA and the CPU
+ * reads every block back into back_buff to check it. samples gets the GPU write time.
+ * If flush_samples is not NULL, each batch is followed by a GPU flush and
+ * flush_samples gets write + flush time. */
+static int
+run_write_batches(struct gpu_qpair *q, struct ns_entry *ns_entry, void *batch_buff, void *back_buff,
+		  uint64_t batch_phys, uint32_t nsid, uint32_t ss, int batchsize, int iters,
+		  uint64_t *next_cid, double *samples, double *flush_samples, int run)
+{
+	int failed = 0;
+	int rc;
+	for (int iter = 0; iter < iters; iter++) {
+		/* unique stamp in every block, so data left by an older batch can't pass */
+		for (int i = 0; i < batchsize; i++) {
+			uint64_t stamp = *next_cid + i;
+			memcpy((char *)batch_buff + (size_t)i * SLOT_STRIDE, &stamp, sizeof(stamp));
+		}
+
+		qargs_t qargs = {*next_cid, batch_phys, WRITE_LBA, SPDK_NVME_OPC_WRITE, nsid, 1};
+		*(next_cid) += batchsize;
+		double num = 0;
+		double *sample;
+		if(samples == NULL){
+			sample = &num;
+		}
+		else{
+			sample = &samples[iter];
+		}
+		rc = gpu_io_host(q, &qargs, sample, batchsize);
+		if (rc != 0) {
+			printf("gpu_io_host write failed at run %d (batch %d) iter %d: %d\n",
+				run, batchsize, iter, rc);
+			failed = 1;
+			break;
+		}
+
+		if (flush_samples != NULL) {
+			qargs_t flushargs = {*next_cid, 0, 0, SPDK_NVME_OPC_FLUSH, nsid, 1};
+			*(next_cid) += 1;
+			double flush_time = 0;
+			rc = gpu_io_host(q, &flushargs, &flush_time, 1);
+			if (rc != 0) {
+				printf("gpu_io_host flush failed at run %d (batch %d) iter %d: %d\n",
+					run, batchsize, iter, rc);
+				failed = 1;
+				break;
+			}
+			flush_samples[iter] = *sample + flush_time;
+		}
+
+		memset(back_buff, 0x77, (size_t)batchsize * SLOT_STRIDE);
+		for (int i = 0; i < batchsize; i++) {
+			unsigned char *w = (unsigned char *)batch_buff + (size_t)i * SLOT_STRIDE;
+			unsigned char *r = (unsigned char *)back_buff + (size_t)i * SLOT_STRIDE;
+
+			if (spdk_read_blocks(ns_entry, r, WRITE_LBA + i, 1) != 0) {
+				printf("read back of LBA %d failed\n", WRITE_LBA + i);
+				failed = 1;
+				break;
+			}
+			if (memcmp(w, r, ss) != 0) {
+				printf("write run %d (batch %d) iter %d slot %d wrong: got %02x %02x %02x %02x, want %02x %02x %02x %02x\n",
+					run, batchsize, iter, i, r[0], r[1], r[2], r[3], w[0], w[1], w[2], w[3]);
+				failed = 1;
+				break;
+			}
+		}
+		if (failed) {
+			break;
+		}
+	}
+	return failed;
+}
+
 static void
-run_benchmark(struct gpu_qpair *q, void *batch_buff, void *ref_buff, uint64_t batch_phys,
-	      uint32_t nsid, uint32_t ss)
+print_stats(const char *label, int batchsize, double *samples)
+{
+	double sum = 0;
+
+	qsort(samples, NUM_ITERS, sizeof(samples[0]), comp);
+	for (int i = 0; i < NUM_ITERS; i++) {
+		sum += samples[i];
+	}
+	printf("%s %3d: min %9.2f  p50 %9.2f  p99 %9.2f  max %9.2f  mean %9.2f us\n",
+	       label, batchsize, samples[0], samples[NUM_ITERS / 2],
+	       samples[(NUM_ITERS * 99) / 100], samples[NUM_ITERS - 1], sum / NUM_ITERS);
+}
+
+/* opc picks the benchmark: SPDK_NVME_OPC_READ or SPDK_NVME_OPC_WRITE.
+ * The write one overwrites ref_buff (used for the read back), so run it last. */
+static void
+run_benchmark(struct gpu_qpair *q, struct ns_entry *ns_entry, void *batch_buff, void *ref_buff,
+	      uint64_t batch_phys, uint32_t nsid, uint32_t ss, uint16_t opc)
 {
 	static const int batchsizes[NUM_RUNS] = {1, 2, 4, 8, 16, 32, 60, 63, 64, 65, 128, 192, 255};
 	static double samples[NUM_ITERS];
+	static double flush_samples[NUM_ITERS];
 	/* keeps increasing across every batch of every N, so no two batches
 	 * share a CID range; uint16_t wrap is handled by the kernel's range check */
 	uint64_t next_cid = 1;
 	int failed = 0;
 	int run, i;
+	int failed2;
+	bool write = opc == SPDK_NVME_OPC_WRITE;
 
-	
-	int failed2 = run_batches(q, batch_buff, ref_buff, batch_phys, nsid, ss, 64, 5000, &next_cid, NULL, -1);
-	if(failed2) return;
+	printf("---------- %s BENCHMARK ----------\n", write ? "WRITE" : "READ");
+
+	if (write) {
+		for (i = 0; i < MAX_BATCH; i++) {
+			memset((char *)batch_buff + (size_t)i * SLOT_STRIDE, 0x10 + i, ss);
+		}
+		failed2 = run_write_batches(q, ns_entry, batch_buff, ref_buff, batch_phys, nsid, ss, 64, 5000, &next_cid, NULL, NULL, -1);
+	} else {
+		failed2 = run_batches(q, batch_buff, ref_buff, batch_phys, nsid, ss, 64, 5000, &next_cid, NULL, -1);
+	}
+	if(failed2) {
+		printf("FAIL\n");	
+		return;
+	}
 
 
 	for (run = 0; run < NUM_RUNS; run++) {
 		int batchsize = batchsizes[run];
-		double sum = 0;
 
-		failed = run_batches(q, batch_buff, ref_buff, batch_phys, nsid, ss, batchsize, NUM_ITERS, &next_cid, samples, run);
+		if (write) {
+			failed = run_write_batches(q, ns_entry, batch_buff, ref_buff, batch_phys, nsid, ss, batchsize, NUM_ITERS, &next_cid, samples, flush_samples, run);
+		} else {
+			failed = run_batches(q, batch_buff, ref_buff, batch_phys, nsid, ss, batchsize, NUM_ITERS, &next_cid, samples, run);
+		}
 
 		
 		if (failed) {
 			break;
 		}
 
-		qsort(samples, NUM_ITERS, sizeof(samples[0]), comp);
-		for (i = 0; i < NUM_ITERS; i++) {
-			sum += samples[i];
+		print_stats("batch", batchsize, samples);
+		if (write) {
+			print_stats("batch+flush", batchsize, flush_samples);
 		}
-		printf("batch %3d: min %9.2f  p50 %9.2f  p99 %9.2f  max %9.2f  mean %9.2f us\n",
-		       batchsize, samples[0], samples[NUM_ITERS / 2],
-		       samples[(NUM_ITERS * 99) / 100], samples[NUM_ITERS - 1], sum / NUM_ITERS);
 	}
 
 	printf("loop stopped at run %d of %d\n", run, NUM_RUNS);
@@ -318,7 +423,8 @@ bench(void)
 			goto free_buffers;
 		}
 
-		run_benchmark(&q, batch_buff, ref_buff, batch_phys, nsid, ss);
+		run_benchmark(&q, ns_entry, batch_buff, ref_buff, batch_phys, nsid, ss, SPDK_NVME_OPC_READ);
+		run_benchmark(&q, ns_entry, batch_buff, ref_buff, batch_phys, nsid, ss, SPDK_NVME_OPC_WRITE);
 
 free_buffers:
 		spdk_free(batch_buff);
