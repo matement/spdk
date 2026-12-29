@@ -358,6 +358,36 @@ Always pass `-r`, so it can't probe other devices.
 | `pattern write N failed` / `reference read N failed` | The normal (CPU) qpair failed; the problem is not the GPU path. |
 | `LBA A and LBA B are identical` | See "LBA 0 is not written" above. |
 
+### 7. Run gpu_mq_test
+
+`examples/nvme/gpu_mq_test/gpu_mq_test.c` is the harness for tests with several GPU queues. What it does, in order:
+
+1. Attaches the one controller whose PCIe address is given on the command line. Without a valid address it prints the usage and exits.
+2. Selects the first active namespace and prints its ID, sector size and sector count.
+3. Calls `run_test()`, which holds the test itself (in progress). Each GPU queue is a `struct gpu_queue`: `setup_gpu_queue` creates it, `gpu_io_host` takes its `.q` member, and `cleanup_gpu_queue` frees it.
+4. Detaches the controller.
+
+GPU writes go to LBA 1024 and up, so only run it on a disposable drive.
+
+Build and copy:
+
+```
+make -C examples/nvme/gpu_mq_test CUDA_ARCH=75
+ldd build/examples/gpu_mq_test | grep -E "home1|not found"
+\cp -f build/examples/gpu_mq_test /tmp/mmentolli-spdk/
+```
+
+If `lib/nvme` changed, rebuild the library first: `make -C lib/nvme CUDA_ARCH=75`.
+
+Run (the drive must already be bound, see steps 1 and 2; keep `sudo dmesg -w` open in another terminal):
+
+```
+cd /tmp/mmentolli-spdk
+sudo ./gpu_mq_test 0000:19:00.0
+```
+
+The address is a plain argument here, not `-r 'trtype:PCIe traddr:...'` as in the other two programs.
+
 ## Open items
 
 - **Check the kernel launch** in `gpu_mmio_write`: `cudaGetLastError()` after the launch and the return value of `cudaDeviceSynchronize()`. Otherwise a failed launch looks exactly like a lost doorbell.

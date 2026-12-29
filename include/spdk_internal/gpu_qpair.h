@@ -16,6 +16,12 @@ enum errorCodes{
 	flushArgError = -7
 };
 
+enum quick_opcodes{
+	gpu_read = SPDK_NVME_OPC_READ,
+	gpu_write = SPDK_NVME_OPC_WRITE,
+	gpu_flush = SPDK_NVME_OPC_FLUSH
+};
+
 typedef struct qargs{
 	uint64_t cid;
 	uint64_t prp1; 
