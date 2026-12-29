@@ -136,9 +136,9 @@ run_batches(struct gpu_qpair *q, void *batch_buff, void *ref_buff, uint64_t batc
 		else{
 			sample = &samples[iter];
 		}
-		rc = gpu_read_host(q, &qargs, sample, batchsize);
+		rc = gpu_io_host(q, &qargs, sample, batchsize);
 		if (rc != 0) {
-			printf("gpu_read_host failed at run %d (batch %d) iter %d: %d\n",
+			printf("gpu_io_host failed at run %d (batch %d) iter %d: %d\n",
 				run, batchsize, iter, rc);
 			failed = 1;
 			break;
@@ -172,13 +172,11 @@ run_benchmark(struct gpu_qpair *q, void *batch_buff, void *ref_buff, uint64_t ba
 	 * share a CID range; uint16_t wrap is handled by the kernel's range check */
 	uint64_t next_cid = 1;
 	int failed = 0;
-	int run, iter = 0, i;
-
-	//printf("THIS IS ONLY BATCHISE = 60\n");
+	int run, i;
 
 	
 	int failed2 = run_batches(q, batch_buff, ref_buff, batch_phys, nsid, ss, 64, 5000, &next_cid, NULL, -1);
-	if(failed2) return -1;
+	if(failed2) return;
 
 
 	for (run = 0; run < NUM_RUNS; run++) {
@@ -201,7 +199,7 @@ run_benchmark(struct gpu_qpair *q, void *batch_buff, void *ref_buff, uint64_t ba
 		       samples[(NUM_ITERS * 99) / 100], samples[NUM_ITERS - 1], sum / NUM_ITERS);
 	}
 
-	printf("loop stopped at run %d of %d (iter %d of %d)\n", run, NUM_RUNS, iter, NUM_ITERS);
+	printf("loop stopped at run %d of %d\n", run, NUM_RUNS);
 	printf(failed ? "FAIL\n" : "PASS\n");
 }
 

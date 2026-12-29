@@ -382,9 +382,9 @@ hello_world(void)
                 }
 		double dummy;
 		uint32_t nsid = spdk_nvme_ns_get_id(ns_entry->ns);
-                rc = gpu_read_one_host(&q, 1, gpu_buf_phys, 0, &dummy, SPDK_NVME_OPC_READ, nsid, 1);
+                rc = gpu_io_host(&q, &(qargs_t){1, gpu_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1}, &dummy, 1);
                 if (rc != 0) {
-                        printf("gpu_read_one_host failed: %d\n", rc);
+                        printf("gpu_io_host failed: %d\n", rc);
                         return;
                 }
 
@@ -403,14 +403,13 @@ hello_world(void)
 		 *  operation.  It is the responsibility of the caller to ensure all
 		 *  pending I/O are completed before trying to free the qpair.
 		 */
-		//memset((void *)q.cpl, 0, q.size * sizeof(q.cpl[0]));
 		int loopflag = 0;
 		double elapsed_arr[itterations];
 		memset(elapsed_arr, 0, itterations*sizeof(double));
 		for(n = 0; n < itterations; n++){
 			memset(gpu_buf, 0, 0x1000);
 			double elapsed = 0.0;
-			rc = gpu_read_one_host(&q, (uint16_t)(n+1), gpu_buf_phys, 0, &elapsed, SPDK_NVME_OPC_READ, nsid, 1);	
+			rc = gpu_io_host(&q, &(qargs_t){(uint16_t)(n+1), gpu_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1}, &elapsed, 1);	
 			if(rc != 0){
 				fprintf(stderr, "wrapper failed at %d\n", n);
 				loopflag = 1;
@@ -431,14 +430,14 @@ hello_world(void)
 		uint64_t nsectors = spdk_nvme_ns_get_num_sectors(ns_entry->ns);
 		if(!loopflag){
 			//check the last block if it returns 
-			if(gpu_read_one_host(&q, 0, gpu_buf_phys, nsectors-1, &dummy, SPDK_NVME_OPC_READ, nsid, 1) == success){
+			if(gpu_io_host(&q, &(qargs_t){0, gpu_buf_phys, nsectors-1, SPDK_NVME_OPC_READ, nsid, 1}, &dummy, 1) == success){
 				printf("PASS\n");
 			}
 			else{
 				printf("FAIL\n");
 			}
 			//check if there is an out of range read
-			int error_message = gpu_read_one_host(&q, 1, gpu_buf_phys, nsectors, &dummy, SPDK_NVME_OPC_READ, nsid, 1);
+			int error_message = gpu_io_host(&q, &(qargs_t){1, gpu_buf_phys, nsectors, SPDK_NVME_OPC_READ, nsid, 1}, &dummy, 1);
 			if(error_message == outOfRangeError){
 				printf("PASS\n");
 			}
@@ -446,30 +445,30 @@ hello_world(void)
 				printf("FAIL\n");
 			}
 			//check error for wrong opcode
-			error_message = gpu_read_one_host(&q, 1, gpu_buf_phys, 0, &dummy, 0x102, nsid, 1);
+			error_message = gpu_io_host(&q, &(qargs_t){1, gpu_buf_phys, 0, 0x102, nsid, 1}, &dummy, 1);
 			if(error_message == driverError){
 				printf("PASS\n");
 			}
 			else printf("FAIL\n");
 			//check if there are no blocks to copy over
-			error_message = gpu_read_one_host(&q, 1, gpu_buf_phys, 0, &dummy, SPDK_NVME_OPC_READ, nsid, 0);
+			error_message = gpu_io_host(&q, &(qargs_t){1, gpu_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 0}, &dummy, 1);
 			if(error_message == driverError)	
 				printf("PASS\n");
 			else	
 				printf("FAIL\n");
 			//check if the opc == SPDK_NVME_OPC_READ
-			error_message = gpu_read_one_host(&q, 1, gpu_buf_phys, 0, &dummy, SPDK_NVME_OPC_COMPARE, nsid, 1);
+			error_message = gpu_io_host(&q, &(qargs_t){1, gpu_buf_phys, 0, SPDK_NVME_OPC_COMPARE, nsid, 1}, &dummy, 1);
 			if(error_message == driverError)	
 				printf("PASS\n");
 			else	
 				printf("FAIL\n");
-			error_message = gpu_read_one_host(&q, 1, gpu_buf_phys, nsectors-1, &dummy, SPDK_NVME_OPC_READ, nsid, 2);
+			error_message = gpu_io_host(&q, &(qargs_t){1, gpu_buf_phys, nsectors-1, SPDK_NVME_OPC_READ, nsid, 2}, &dummy, 1);
 			if(error_message == outOfRangeError)
 				printf("PASS\n");
 			else 
 				printf("FAIL\n");
 
-			error_message = gpu_read_one_host(&q, 1, gpu_buf_phys, nsectors-2, &dummy, SPDK_NVME_OPC_READ, nsid, 2);
+			error_message = gpu_io_host(&q, &(qargs_t){1, gpu_buf_phys, nsectors-2, SPDK_NVME_OPC_READ, nsid, 2}, &dummy, 1);
 			if(error_message == success)
 				printf("PASS\n");
 			else 
@@ -484,7 +483,7 @@ hello_world(void)
 			memset(gpu_buf, 0x44, 0x1000);
 			memset(spdkbuff4kb, 0x55, 0x1000);
 			int completionflag = 0;
-			error_message = gpu_read_one_host(&q, 1, gpu_buf_phys, 0, &dummy, SPDK_NVME_OPC_READ, nsid, nblocks4kb);
+			error_message = gpu_io_host(&q, &(qargs_t){1, gpu_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, nblocks4kb}, &dummy, 1);
 			if(error_message != success)
 				printf("%d\n", error_message);
 			if(error_message == success){
@@ -508,10 +507,9 @@ hello_world(void)
 			printf("cnt = %d, fastest = %0.2lfmicrosec, median = %.2lfmicrosec, 99th%% = %.2lf\n", cnt, min, median, p99);
 			
 		}
-		//memset((void *)q.cpl, 0, q.size * sizeof(q.cpl[0]));   /* [4] NEW: clear the whole CQ */
 
 		printf("---------------------------------------------------------\nMuntithreaded test START\n");
-		int batchsize = 60;
+		int batchsize = 255;
 		uint64_t want = (uint64_t)batchsize * 4096;
 		uint64_t buffersize = want;
 		uint32_t ss = spdk_nvme_ns_get_sector_size(ns_entry->ns);
@@ -564,7 +562,7 @@ hello_world(void)
 			memset(batch_buff, 0x66, want);
 			double elapsed = 0.0;
 			qargs_t qargs = {(uint64_t)(n * batchsize + 1), gpu_batch_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1};
-			rc = gpu_nvme_host(&q, &qargs, &elapsed, batchsize);
+			rc = gpu_io_host(&q, &qargs, &elapsed, batchsize);
 			if(rc != 0){
 				printf("wrapper failed at %d (tail=%u head=%u phase=%u)\n", n, q.sq_tail, q.cq_head, q.phase);
 				loopflag = 1;
@@ -602,13 +600,13 @@ hello_world(void)
 
 		double elapsed2 = 0.0;
 		qargs_t bad = {5001, gpu_batch_buf_phys, nsectors - (batchsize - 1), SPDK_NVME_OPC_READ, nsid, 1};
-		int error = gpu_nvme_host(&q, &bad, &elapsed2, batchsize);
+		int error = gpu_io_host(&q, &bad, &elapsed2, batchsize);
 		printf("after bad:   error=%d tail=%u head=%u\n", error, q.sq_tail, q.cq_head);
 		
 		printf("---------- batch tests start----------\n");
 		memset(batch_buff, 0x66, want);
 		qargs_t good = {6001, gpu_batch_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1};
-		error = gpu_nvme_host(&q, &good, &elapsed2, batchsize);
+		error = gpu_io_host(&q, &good, &elapsed2, batchsize);
 		printf("after good:   error=%d tail=%u head=%u\n", error, q.sq_tail, q.cq_head);
 		printf("---------- batch tests end ----------\n");
 
@@ -619,10 +617,10 @@ hello_world(void)
 
 		q.phase ^= 1;
 		bad = (qargs_t){7001, gpu_batch_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1};
-		error = gpu_nvme_host(&q, &bad, &elapsed2, batchsize);
+		error = gpu_io_host(&q, &bad, &elapsed2, batchsize);
 		printf("bad cid=%lu:   error=%d tail=%u head=%u\n", bad.cid, error, q.sq_tail, q.cq_head);
 		bad = (qargs_t){8001, gpu_batch_buf_phys, 0, SPDK_NVME_OPC_READ, nsid, 1};
-		error = gpu_nvme_host(&q, &bad, &elapsed2, batchsize);
+		error = gpu_io_host(&q, &bad, &elapsed2, batchsize);
 		printf("bad cid=%lu:   error=%d tail=%u head=%u\n", bad.cid, error, q.sq_tail, q.cq_head);
 
 		printf("---------- cid error test end ----------\n");
@@ -631,9 +629,10 @@ hello_world(void)
 		spdk_free(batch_buff);
 		spdk_free(ref_buff);
 		printf("Muntithreaded test END\n---------------------------------------------------------\n");
-
+		/*bring the queue to a normal state*/
 		q.phase ^= 1;
 		q.cq_dead_flag = 0;
+		*q.gpu_cq_hdbl = q.cq_head;
 
 		printf("---------- WRITE TEST START ----------\n");
 		uint64_t write_lba = 1024;
@@ -652,7 +651,7 @@ hello_world(void)
 		}
 
 		qargs_t writeArgs = {9001, wsrc_phys, write_lba, SPDK_NVME_OPC_WRITE, nsid, 1};
-		error = gpu_nvme_host(&q, &writeArgs, &elapsed2, 1);
+		error = gpu_io_host(&q, &writeArgs, &elapsed2, 1);
 
 		memset(wback, 0x55, ss);
 
@@ -679,7 +678,7 @@ hello_world(void)
 
 
 		printf("---------- MULTITHREAD WRITE TEST START ----------\n");
-		batchsize = 254;
+		batchsize = 255;
 		want = (uint64_t)batchsize * 4096;
 		wsrc = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
 		wback = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
@@ -717,7 +716,7 @@ hello_world(void)
 				memcpy(wsrc + j * 0x1000, &stamp, sizeof(stamp));
 			}
 			writeArgs = (qargs_t){(uint64_t)(i * batchsize + 1), wsrc_phys, write_lba, SPDK_NVME_OPC_WRITE, nsid, 1};
-			error = gpu_nvme_host(&q, &writeArgs, elapsed_write_ptr, batchsize);
+			error = gpu_io_host(&q, &writeArgs, elapsed_write_ptr, batchsize);
 			if(error != success){
 				printf("gpu batch write failed with error %d\n", error);
 				loopflag = 1;
@@ -765,7 +764,7 @@ hello_world(void)
 		}
 		else{
 			qargs_t flushargs = {11001, 0, 0, SPDK_NVME_OPC_FLUSH, nsid, 1};
-			error = gpu_nvme_host(&q, &flushargs, &elapsed2, 1);
+			error = gpu_io_host(&q, &flushargs, &elapsed2, 1);
 			printf(error == success ? "PASS\n" : "FAIL\n");
 		}
 		printf("---------- FLUSH TEST END ----------\n");

@@ -49,10 +49,11 @@ printf("cudaHostGetDevicePointer: %s -> %p\n", cudaGetErrorString(err), (void *)
 
 ### SQ/CQ work (`gpu_qpair`, in progress)
 
-- `lib/nvme/gpu_qpair.cu` defines `gpu_qpair_fill`, `gpu_read_one_host`, `translate_to_gpu`, `gpu_read_one` and `gpu_complete_one`. Only `gpu_mmio_write`, `gpu_qpair_fill`, `gpu_read_one_host` and `translate_to_gpu` have plain C symbol names; `gpu_read_one` and `gpu_complete_one` are C++-mangled (`_Z12gpu_read_one9gpu_qpairtmm`, `_Z16gpu_complete_one9gpu_qpairt`). Any C caller of the mangled ones needs `extern "C"` on the declaration and definition, or an undefined reference results.
+- `lib/nvme/gpu_qpair.cu` defines the host functions `translate_to_gpu` and `gpu_io_host`, and the GPU kernels `gpu_submit_batch` and `gpu_complete_batch`. `gpu_qpair_fill` is in `lib/nvme/nvme_pcie_common.c`. The three host functions are declared `extern "C"` in `include/spdk_internal/gpu_qpair.h`, so C code can call them; the kernels are only launched from `gpu_io_host`.
+- `gpu_io_host(q, &qargs, &elapsed, batchsize)` does a synchronous batch of reads or writes, or a single flush. One GPU thread per command builds and submits it, and one doorbell ring covers the whole batch. Use batchsize 1 for a single I/O.
 - The SQ and CQ are registered with `cudaHostRegister` with the messages `gpu_qpair: cudaHostRegister(SQ) failed: %s` and `(CQ)`. SQ/CQ are normal host DMA memory (use the mapped flag, not `cudaHostRegisterIoMemory`, which is for BAR MMIO only).
 - Test program: `examples/nvme/gpu_qpair_test/gpu_qpair_test.c` (steps under "5. Run gpu_qpair_test"). It ran fine on the Lexar on Nov 12.
-- Benchmark program: `examples/nvme/gpu_qpair_bench/gpu_qpair_bench.c` (steps under "6. Run gpu_qpair_bench"). Setup only for now; `run_benchmark()` is empty.
+- Benchmark program: `examples/nvme/gpu_qpair_bench/gpu_qpair_bench.c` (steps under "6. Run gpu_qpair_bench"). It times GPU reads at batch sizes from 1 to 255.
 
 ## The three bugs it took to get here
 
@@ -253,15 +254,19 @@ To give the drive back to the kernel afterwards: `cd /tmp/mmentolli-spdk/spdk &&
 
 ### 5. Run gpu_qpair_test
 
-`examples/nvme/gpu_qpair_test/gpu_qpair_test.c` is `hello_world` plus a GPU-driven read. What it does, in order:
+`examples/nvme/gpu_qpair_test/gpu_qpair_test.c` is `hello_world` plus GPU-driven reads, writes and a flush. What it does, in order:
 
 1. Attaches the controller and allocates two I/O qpairs: a normal one and a second one for the GPU.
 2. `gpu_qpair_fill` reads the second qpair's queue size, SQ tail, CQ head, phase bit, SQ/CQ memory addresses and doorbell pointers, and the test prints them. `translate_to_gpu` registers the SQ and CQ memory with CUDA and the test prints the addresses again (`after registration`).
 3. The CPU writes `Hello world!` to LBA 0 and reads it back through the normal qpair. This confirms the drive works before the GPU is involved.
-4. The GPU reads LBA 0 into a separate DMA buffer through the second qpair (`gpu_read_one_host`, command id 1). The test waits up to 1 s for the buffer to change, then prints `GPU read: '...'` and the completion entry (`cid`, phase `p`, `sct`, `sc`).
+4. The GPU reads LBA 0 into a separate DMA buffer through the second qpair (`gpu_io_host` with batchsize 1, command id 1). The test waits up to 1 s for the buffer to change, then prints `GPU read: '...'` and the completion entry (`cid`, phase `p`, `sct`, `sc`).
 5. A loop of 600 iterations: zero the buffer, issue a GPU read with command id n+1, compare with `Hello world!`. It stops at the first mismatch and prints `loop stopped at iteration N of 600`. If 600 is larger than the queue size from the `size=` line, the loop also covers SQ tail / CQ head wrap-around and the phase bit flipping.
+6. Single-command checks: last block, out-of-range LBAs, bad opcodes, zero blocks, and a 4 KiB read compared with a CPU read. Each prints `PASS` or `FAIL`, followed by the latency summary.
+7. Batch reads: the CPU writes patterns to LBAs 1–254, then 600 batches of 255 GPU reads are compared with a CPU read.
+8. Error test: the phase bit is flipped on purpose, so up to 255 `cid N outside batch` lines are expected, and both `bad cid=...` lines should show a non-zero `error`. On a cid error or timeout `gpu_complete_batch` does not ring the CQ head doorbell (acknowledging completions the SSD has not posted yet can leave the queue stuck). The test therefore restores the phase and dead flag, then rings that doorbell itself.
+9. GPU writes at LBA 1024: one single write, then 600 batches of 255, all read back by the CPU and compared. Then one flush.
 
-It writes `Hello world!` to LBA 0 of the drive, so only run it on a disposable drive.
+It overwrites LBAs 0–254 and 1024–1278 of the drive, so only run it on a disposable drive.
 
 Build and copy:
 
@@ -286,7 +291,8 @@ Always pass `-r`, so it can't probe other devices.
 - A `size=... sq_tail=... cq_head=... phase=...` line, with non-NULL `cmd`, `cpl` and doorbell pointers, and an `after registration` line with GPU-usable `cmd`/`cpl` pointers.
 - `Hello world!` (the CPU round trip).
 - `GPU read: 'Hello world!'` and a completion line with `cid=1`, `sct=0`, `sc=0`.
-- `loop stopped at iteration 600 of 600`.
+- `loop stopped at iteration 600 of 600` (twice: single reads, then batch reads).
+- Only `PASS` lines, no `FAIL`.
 - No `Xid 31` / MMU fault in `dmesg`.
 
 **If it fails:**
@@ -295,7 +301,7 @@ Always pass `-r`, so it can't probe other devices.
 |---|---|
 | `gpu_qpair_fill failed: <rc>` | Queue info couldn't be read from the second qpair; check that the library has the GPU fields (`gpu_qpair.cu`, `nvme_pcie_common.c`). |
 | `translate_to_gpu failed: <rc>`, or `gpu_qpair: cudaHostRegister(SQ) failed: ...` / `(CQ)` | CUDA rejected the SQ/CQ memory. Copy the exact text after `failed:`, plus how the memory was allocated (alignment, flags). |
-| `gpu_read_one_host failed: <rc>` / `wrapper failed at N` | The GPU submission failed to launch or complete; check `dmesg` and add `cudaGetLastError()` after the launch. |
+| `gpu_io_host failed: <rc>` / `wrapper failed at N` | The GPU submission failed to launch or complete; check `dmesg` and the error printed just before it (launch failure, timeout, cid mismatch or status error). |
 | `GPU read: ''` with an all-zero completion | The read never completed within 1 s: the doorbell wasn't seen or the CQ wasn't updated. |
 | `sct`/`sc` not 0 | The drive returned an NVMe error for the read (e.g. a bad data address). |
 | `iteration N: wrong data ... (tail= head= phase=)` | Data or completion mismatch at iteration N. Compare `tail`, `head` and `phase` against the queue `size=`; a failure near the queue size points at wrap-around handling. |
@@ -303,13 +309,13 @@ Always pass `-r`, so it can't probe other devices.
 
 ### 6. Run gpu_qpair_bench
 
-`examples/nvme/gpu_qpair_bench/gpu_qpair_bench.c` is the setup part of `gpu_qpair_test` without the tests, with an empty `run_benchmark()` where the benchmark goes. What it does, in order:
+`examples/nvme/gpu_qpair_bench/gpu_qpair_bench.c` is the setup part of `gpu_qpair_test` without the tests, plus a read benchmark in `run_benchmark()`. What it does, in order:
 
 1. Attaches the controller and allocates two I/O qpairs: a normal one and a second one for the GPU.
 2. `gpu_qpair_fill`, sets `q.ns` to the namespace's sector count, then `translate_to_gpu`.
 3. Allocates the batch and reference buffers, 255 slots of 4096 bytes each, and checks that the batch buffer is physically contiguous (`spdk_vtophys`).
 4. Through the normal qpair, writes a different byte pattern (`0x10 + i`) to each of LBAs 1–254, reads LBAs 0–254 into the reference buffer (one per 4096-byte slot) and checks that no two blocks are identical.
-5. Calls `run_benchmark(&q, batch_buff, ref_buff, batch_phys, nsid, sector_size)`.
+5. `run_benchmark()` does 5000 warm-up batches of 64 reads, then 1000 timed batches for each of 13 batch sizes (1 to 255). Every read is compared with the reference buffer. It prints min, p50, p99, max and mean in µs per batch size.
 6. Frees the buffers, clears the CQ (without this it segfaults on exit) and frees both qpairs.
 
 It overwrites LBAs 1–254 of the drive, so only run it on a disposable drive.
@@ -333,9 +339,10 @@ sudo ./gpu_qpair_bench -r 'trtype:PCIe traddr:0000:19:00.0'
 
 Always pass `-r`, so it can't probe other devices.
 
-**Pass criteria (setup only; the benchmark output depends on what `run_benchmark` prints):**
+**Pass criteria:**
 
 - `Attached to 0000:19:00.0`, then a `Namespace ID` line and `Initialization complete.`
+- 13 `batch N: min ... mean ... us` lines, then `loop stopped at run 13 of 13` and `PASS`.
 - None of the error lines below.
 - A clean exit, with no segfault and no `Xid 31` / MMU fault in `dmesg`.
 
@@ -359,9 +366,8 @@ Always pass `-r`, so it can't probe other devices.
 - **`iofilespdk` read print**: `read_complete` prints the buffer with `%s`. Binary data may have no terminating zero, so it can read past the buffer. Limit it with `%.*s` or skip it for binary files.
 - **`iofilespdk.c` line ~63**: `SPDK_NOTICELOG("Couldnt open readback.bin\n", context->file_size);` passes an argument the format string never uses (`-Wformat-extra-args`). Remove the argument or add the matching specifier.
 - **Add `iofilespdk` to `examples/bdev/Makefile`** (`DIRS-y`) and wire `gpu_fill.o` into its dependencies.
-- **`gpu_qpair` symbols**: decide which of `gpu_read_one` / `gpu_complete_one` are called from C and give them `extern "C"` linkage.
 - **Performance**: one kernel launch + sync per doorbell. Measure it; BaM avoids this with a persistent kernel.
-- **Next BaM step**: move SQ/CQ into GPU-accessible memory so the GPU builds commands, not just announces them.
+- **Next BaM step**: move SQ/CQ from host memory into GPU memory. The GPU already builds the commands (`gpu_submit_batch`), but the queues still live in host memory.
 - **Same-socket placement** for bulk P2P: ask whether a GPU or NVMe can be moved to the same socket on shuttle6.
 
 ## Unit tests
@@ -381,7 +387,6 @@ DEFINE_STUB_V(gpu_mmio_write, (volatile uint32_t *dbl, uint32_t val));
 |---|---|
 | `undefined reference to gpu_mmio_write` (library) | `CONFIG_CUDA` not set. Configure with `--with-cuda`. |
 | `undefined reference to gpu_mmio_write` (`*_ut` only) | Missing `DEFINE_STUB_V` in the test file. |
-| `undefined reference to gpu_read_one` (or `gpu_complete_one`) from C | These are C++-mangled; add `extern "C"`. |
 | `Unsupported gpu architecture 'sm_60'` / `'sm_70'` | Pass `CUDA_ARCH=75` on the make command line. |
 | `No rule to make target '/home/mateo/spdk/...'` | Stale `mk/config.mk`. Rerun `./configure`. |
 | `CUnit/Basic.h: No such file or directory` | Configure with `--disable-unit-tests --disable-tests`. |
