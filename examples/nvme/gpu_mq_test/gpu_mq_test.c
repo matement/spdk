@@ -13,7 +13,7 @@
 
 typedef struct gpu_queue {
 	struct spdk_nvme_qpair		*qpair;
-	struct gpu_qpair		q;
+	struct gpu_qpair		*q;
 	struct spdk_nvme_cmd		*host_cmd;
 	volatile struct spdk_nvme_cpl	*host_cpl;
 	bool				registered;
@@ -93,17 +93,17 @@ setup_gpu_queue(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns, struct g
 		return -1;
 	}
 
-	rc = gpu_qpair_fill(gq->qpair, &gq->q);
+	rc = gpu_qpair_fill(gq->qpair, gq->q);
 	if (rc != 0) {
 		fprintf(stderr, "gpu_qpair_fill() failed: %d\n", rc);
 		return rc;
 	}
 
-	gq->q.ns = spdk_nvme_ns_get_num_sectors(ns);
-	gq->host_cmd = gq->q.cmd;
-	gq->host_cpl = gq->q.cpl;
+	gq->q->ns = spdk_nvme_ns_get_num_sectors(ns);
+	gq->host_cmd = gq->q->cmd;
+	gq->host_cpl = gq->q->cpl;
 
-	rc = translate_to_gpu(&gq->q);
+	rc = translate_to_gpu(gq->q);
 	if (rc != 0) {
 		fprintf(stderr, "translate_to_gpu() failed: %d\n", rc);
 		return rc;
@@ -124,36 +124,50 @@ unregister_host_memory(void *ptr, const char *name)
 	}
 }
 
-static void
-cleanup_gpu_queue(struct gpu_queue *gq)
-{
-	if (gq->registered) {
-		unregister_host_memory(gq->host_cmd, "SQ");
-		unregister_host_memory((void *)gq->host_cpl, "CQ");
-		memset((void *)gq->host_cpl, 0, gq->q.size * sizeof(*gq->host_cpl));
-		gq->registered = false;
-	}
+	static void
+	cleanup_gpu_queue(struct gpu_queue *gq)
+	{
+		if (gq->registered) {
+			unregister_host_memory(gq->host_cmd, "SQ");
+			unregister_host_memory((void *)gq->host_cpl, "CQ");
+			memset((void *)gq->host_cpl, 0, gq->q->size * sizeof(*gq->host_cpl));
+			gq->registered = false;
+		}
 
-	if (gq->qpair != NULL) {
-		spdk_nvme_ctrlr_free_io_qpair(gq->qpair);
-		gq->qpair = NULL;
+		if (gq->qpair != NULL) {
+			spdk_nvme_ctrlr_free_io_qpair(gq->qpair);
+			gq->qpair = NULL;
+		}
 	}
-}
 
 static void
 run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns, struct gpu_queue *gq)
 {
-	gpu_queue_t gq1, gq2;
+	struct gpu_qpair *queue_arr;
+	uint32_t nqueues;
 	uint32_t nsid = spdk_nvme_ns_get_id(ns);
-	setup_gpu_queue(ctrlr, ns, &gq1);
-	setup_gpu_queue(ctrlr, ns, &gq2);
 	int batchsize = 8;
 	uint64_t want = (uint64_t)batchsize*0x1000;
 	uint64_t buffersize = want;
+	gpu_queue_t gq1 = {}, gq2 = {};
+	struct spdk_nvme_qpair *cpu_qp = NULL;
+	qargs_t *arg_arr = NULL;
 
-	struct spdk_nvme_qpair *cpu_qp = spdk_nvme_ctrlr_alloc_io_qpair(ctrlr, NULL, 0);
+
+	int error = gpu_set_qpairs(ctrlr, &queue_arr, &nqueues, 2);
+	if(error != success){
+		printf("something went wrong\n");
+		goto out;
+	}
+
+	gq1.q = &queue_arr[0];
+	gq2.q = &queue_arr[1];
+	setup_gpu_queue(ctrlr, ns, &gq1);
+	setup_gpu_queue(ctrlr, ns, &gq2);
+
+	cpu_qp = spdk_nvme_ctrlr_alloc_io_qpair(ctrlr, NULL, 0);
 	if(cpu_qp == NULL){
-		printf("Couldnt allocate cpu qpair\n")
+		printf("Couldnt allocate cpu qpair\n");
 		goto out;
 	}
 
@@ -178,20 +192,28 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns, struct gpu_queu
 	double elapsed1, elapsed2;
 	elapsed1 = 0;
 	elapsed2 = 0;
-
-	qargs_t args1 = {101, buf_phys1, 0, gpu_read, nsid, 1}; 
-	qargs_t args2 = {201, buf_phys2, 1024, gpu_write, nsid, 1};
 	
-	int error_read = gpu_io_host(&gq1.q, &args1, &elapsed1, batchsize);
-	int error_write = gpu_io_host(&gq2.q, &args2, &elapsed2, batchsize);
-
-	if(spdk_read_blocks(ns, cpu_qp, ref_buff1, 1)){
-		printf("reference couldnt get data for read\n");
+	error = gpu_set_qargs(&arg_arr, nqueues);
+	if(error != success){
+		printf("couldnt allocate argument array\n");
 		goto out;
 	}
 
+	arg_arr[0] = (qargs_t){101, buf_phys1, 0, gpu_read, nsid, 1}; 
+	arg_arr[1] = (qargs_t){201, buf_phys2, 1024, gpu_write, nsid, 1};
+
+	int error_read = gpu_io_host(gq1.q, &arg_arr[0], &elapsed1, batchsize);
+	int error_write = gpu_io_host(gq2.q, &arg_arr[1], &elapsed2, batchsize);
+
+	for(int i = 0; i<batchsize; i++){
+		if(spdk_read_blocks(ns, cpu_qp, (char *)ref_buff1 + i*0x1000, i, 1)){
+			printf("reference couldnt get data for read\n");
+			goto out;
+		}
+	}
+
 	if(error_read == success){
-		if(memcmp(ref_buff1, buff1, want) == 0){
+		if(memcmp(ref_buff1, buff1, want) != 0){
 			printf("Read fail\n");
 			goto out;
 		}
@@ -203,6 +225,10 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns, struct gpu_queu
 	out:
 	cleanup_gpu_queue(&gq1);
 	cleanup_gpu_queue(&gq2);
+	spdk_nvme_ctrlr_free_io_qpair(cpu_qp);
+	cudaFreeHost(queue_arr);
+	cudaFreeHost(arg_arr);
+	
 	return;
 
 }

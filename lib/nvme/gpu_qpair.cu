@@ -297,3 +297,54 @@ extern "C" int gpu_io_host(struct gpu_qpair *q, qargs_t *qargs, double *elapsed,
 	return 0;
 }	
 
+extern "C" int gpu_set_qpairs(struct spdk_nvme_ctrlr *ctrlr, struct gpu_qpair **queue_arr, uint32_t *queue_count, const uint32_t reserved){
+	const struct spdk_nvme_ctrlr_opts * options = spdk_nvme_ctrlr_get_opts(ctrlr);	
+	uint32_t nqueues = options->num_io_queues;
+	assert(nqueues>0 && nqueues>reserved);
+	uint32_t qsize = nqueues - reserved;
+
+	struct gpu_qpair *host_queue_arr;
+	struct gpu_qpair *dev_queue_arr;
+
+	cudaError_t err = cudaHostAlloc((void **)&host_queue_arr, qsize*sizeof(struct gpu_qpair), cudaHostAllocMapped);
+	if(err != cudaSuccess){
+		printf("Coulndt allocate queue array\n");
+		return driverError;
+	}
+
+	memset(host_queue_arr, 0, qsize*sizeof(struct gpu_qpair));
+
+	err = cudaHostGetDevicePointer((void **)&dev_queue_arr, host_queue_arr, 0);
+	if(err != cudaSuccess){
+		printf("Coulndt pin queue array\n");
+		cudaFreeHost(host_queue_arr);
+		return driverError;
+	}
+
+	*(queue_arr) = host_queue_arr;
+	*(queue_count) = qsize;
+
+	return success;
+}
+
+
+extern "C" int gpu_set_qargs(qargs_t **qargs, uint32_t argcount){
+	qargs_t *host_qargs_arr;
+	qargs_t *dev_qargs_arr;
+
+	cudaError_t err = cudaHostAlloc((void **)&host_qargs_arr, argcount*sizeof(qargs_t), cudaHostAllocMapped);
+	if(err != cudaSuccess){
+		printf("Couldnt allocate qargs array\n");
+		return driverError;
+	}
+
+	err = cudaHostGetDevicePointer((void **)&dev_qargs_arr, host_qargs_arr, 0);
+	if(err != cudaSuccess){
+		printf("Coulndt pin qargs array\n");
+		cudaFreeHost(host_qargs_arr);
+		return driverError;
+	}
+
+	*(qargs) = host_qargs_arr;
+	return success;
+}

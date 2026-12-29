@@ -2,6 +2,7 @@
 #define GPU_QPAIR
 
 #include "spdk/nvme_spec.h"
+#include "spdk/nvme.h"
 #include <stdint.h>
 struct spdk_nvme_qpair;
 
@@ -49,6 +50,8 @@ extern "C"{
 int gpu_qpair_fill(struct spdk_nvme_qpair *host_qpair, struct gpu_qpair *dev_qpair);
 int translate_to_gpu(struct gpu_qpair *q);
 int gpu_io_host(struct gpu_qpair *q, qargs_t *qargs, double *elapsed, uint32_t batchsize);
+int gpu_set_qpairs(struct spdk_nvme_ctrlr *ctrlr, struct gpu_qpair **queue_arr, uint32_t *queue_count, const uint32_t reserved);
+int gpu_set_qargs(qargs_t **qargs, uint32_t argcount);
 #ifdef __cplusplus
 }
 #endif
