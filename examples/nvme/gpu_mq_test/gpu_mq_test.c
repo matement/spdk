@@ -141,7 +141,7 @@ unregister_host_memory(void *ptr, const char *name)
 	}
 
 static void
-run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns, struct gpu_queue *gq)
+run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 {
 	struct gpu_qpair *queue_arr;
 	uint32_t nqueues;
@@ -154,7 +154,7 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns, struct gpu_queu
 	qargs_t *arg_arr = NULL;
 
 
-	int error = gpu_set_qpairs(ctrlr, &queue_arr, &nqueues, 2);
+	int error = gpu_set_qpairs(ctrlr, &queue_arr, &nqueues, 1);
 	if(error != success){
 		printf("something went wrong\n");
 		goto out;
@@ -248,7 +248,6 @@ main(int argc, char **argv)
 	struct spdk_pci_addr pci_addr;
 	struct spdk_nvme_ctrlr *ctrlr = NULL;
 	struct spdk_nvme_ns *ns;
-	struct gpu_queue gq = {};
 	int rc = 1;
 
 	if (argc != 2 || spdk_pci_addr_parse(&pci_addr, argv[1]) != 0) {
@@ -283,15 +282,10 @@ main(int argc, char **argv)
 		goto exit;
 	}
 
-	if (setup_gpu_queue(ctrlr, ns, &gq) != 0) {
-		goto exit;
-	}
-
-	run_test(ctrlr, ns, &gq);
+	run_test(ctrlr, ns);
 	rc = 0;
 
 exit:
-	cleanup_gpu_queue(&gq);
 	if (ctrlr != NULL) {
 		spdk_nvme_detach(ctrlr);
 	}
