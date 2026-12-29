@@ -511,7 +511,7 @@ hello_world(void)
 			
 		}
 
-		printf("---------------------------------------------------------\nMuntithreaded test START\n");
+		printf("\n---------------------------Muntithreaded test START------------------------------\n");
 		int batchsize = 255;
 		uint64_t want = (uint64_t)batchsize * 4096;
 		uint64_t buffersize = want;
@@ -631,7 +631,7 @@ hello_world(void)
 
 		spdk_free(batch_buff);
 		spdk_free(ref_buff);
-		printf("Muntithreaded test END\n---------------------------------------------------------\n");
+		printf("\n---------------------------Muntithreaded test END------------------------------\n");
 		/*bring the queue to a normal state*/
 		q.phase ^= 1;
 		q.cq_dead_flag = 0;

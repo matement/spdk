@@ -61,6 +61,27 @@ select_namespace(struct spdk_nvme_ctrlr *ctrlr)
 	return ns;
 }
 
+static void
+cmp_read_complete(void *arg, const struct spdk_nvme_cpl *completion)
+{
+	int *state = arg;
+	*state = spdk_nvme_cpl_is_error(completion) ? 2 : 1;
+}
+
+static int
+spdk_read_blocks(struct spdk_nvme_ns *ns, struct spdk_nvme_qpair *qpair, void *buf, uint64_t lba, uint32_t nblocks)
+{
+	int state = 0;
+	int rc = spdk_nvme_ns_cmd_read(ns, qpair, buf, lba, nblocks, cmp_read_complete, &state, 0);
+	if (rc != 0) {
+		return rc;
+	}
+	while (state == 0) {
+		spdk_nvme_qpair_process_completions(qpair, 0);
+	}
+	return state == 1 ? 0 : -1;
+}
+
 static int
 setup_gpu_queue(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns, struct gpu_queue *gq)
 {
@@ -130,21 +151,28 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns, struct gpu_queu
 	uint64_t want = (uint64_t)batchsize*0x1000;
 	uint64_t buffersize = want;
 
+	struct spdk_nvme_qpair *cpu_qp = spdk_nvme_ctrlr_alloc_io_qpair(ctrlr, NULL, 0);
+	if(cpu_qp == NULL){
+		printf("Couldnt allocate cpu qpair\n")
+		goto out;
+	}
+
 	void* buff1 = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
+	void* ref_buff1 = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
+
 	void* buff2 = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
 	if(buff1 == NULL || buff2 == NULL){
-		cleanup_gpu_queue(&gq1);
-		cleanup_gpu_queue(&gq2);
-		return;
+		goto out;
 	}
+
+	memset(buff1, 0xaa, want);
+	memset(ref_buff1, 0xaa, want);
 
 	uint64_t buf_phys1 = spdk_vtophys(buff1, &buffersize);
 	buffersize = want;
 	uint64_t buf_phys2 = spdk_vtophys(buff2, &buffersize);
 	if(buf_phys1 == SPDK_VTOPHYS_ERROR || buf_phys2 == SPDK_VTOPHYS_ERROR){
-		cleanup_gpu_queue(&gq1);
-		cleanup_gpu_queue(&gq2);
-		return;
+		goto out;
 	}
 
 	double elapsed1, elapsed2;
@@ -157,9 +185,22 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns, struct gpu_queu
 	int error_read = gpu_io_host(&gq1.q, &args1, &elapsed1, batchsize);
 	int error_write = gpu_io_host(&gq2.q, &args2, &elapsed2, batchsize);
 
-	printf(error_read == success ? "read pass\n" : "read fail\n");
+	if(spdk_read_blocks(ns, cpu_qp, ref_buff1, 1)){
+		printf("reference couldnt get data for read\n");
+		goto out;
+	}
+
+	if(error_read == success){
+		if(memcmp(ref_buff1, buff1, want) == 0){
+			printf("Read fail\n");
+			goto out;
+		}
+		printf("read pass\n");
+	}
+
 	printf(error_write == success ? "write pass\n" : "write fail\n");
 
+	out:
 	cleanup_gpu_queue(&gq1);
 	cleanup_gpu_queue(&gq2);
 	return;
