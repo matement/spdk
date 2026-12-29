@@ -8,7 +8,7 @@
 /* Byte offset between consecutive commands' buffers in a batch (one page each). */
 #define prpstride 4096
 #define write_window (1024 + 8 * 0x1000)
-/* Fill one NVMe submission entry (64B) for a read. */
+/* Fill one NVMe submission entry (64B): read, write or flush. */
 __device__ void build_cmd(struct spdk_nvme_cmd *c, uint16_t cid,
                                uint64_t prp1, uint64_t lba, uint16_t opc, uint32_t nsid, uint32_t nblock)
 {
@@ -19,7 +19,7 @@ __device__ void build_cmd(struct spdk_nvme_cmd *c, uint16_t cid,
         c->cdw10 = (uint32_t)lba;		/* low 32 bits of the LBA */
         c->cdw11 = (uint32_t)(lba>>32); 	/* high 32 bits of the LBA */
         c->cdw12 = nblock-1;			/* number of blocks minus 1 */
-	c->opc = opc;    			/* the opcode, 0x02 */
+	c->opc = opc;    			/* the opcode (read, write or flush) */
         c->nsid = nsid;                 	/* the namespace */
 }
 
@@ -62,6 +62,14 @@ __global__ void gpu_submit_batch(struct gpu_qpair q, qargs_t args, int batchsize
 }
 
 
+/*
+ * GPU kernel (n threads, single block): thread i waits for the completion at
+ * cq_head+i (phase flips past the end of the ring), then checks its status and
+ * that its cid is in [cid, cid+n). Errors go to perrorCode[i] (host-mapped memory).
+ * Thread 0 rings the CQ head doorbell once for the whole batch, but not after a
+ * cid error or timeout: those CQEs may not have been posted yet.
+ * q is passed by value, so cq_head/phase are NOT advanced here; the host does it.
+ */
 __global__ void gpu_complete_batch(struct gpu_qpair q, uint16_t cid, uint32_t n, int* perrorCode){
 	uint16_t head = q.cq_head;
 	uint8_t phase = q.phase;
@@ -159,10 +167,11 @@ int translate_to_gpu(struct gpu_qpair *q){
 
 
 /*
- * Host entry point: synchronous batch of batchsize reads through the GPU.
- * One gpu_submit_batch launch submits all commands, then one gpu_complete_one
- * launch per CQE (host advances cq_head/phase between launches, since q is by value).
- * Status errors don't stop the loop; cid mismatch / timeout mark the queue dead.
+ * Host entry point: synchronous batch of batchsize reads or writes (or one flush)
+ * through the GPU. One gpu_submit_batch launch submits all commands, then one
+ * gpu_complete_batch launch waits for all CQEs; the host then advances cq_head/phase.
+ * *elapsed = submit+complete time in microseconds.
+ * Status errors return -1 but the queue stays usable; cid mismatch / timeout mark it dead.
  */
 extern "C" int gpu_io_host(struct gpu_qpair *q, qargs_t *qargs, double *elapsed, uint32_t batchsize){
 
@@ -215,14 +224,14 @@ extern "C" int gpu_io_host(struct gpu_qpair *q, qargs_t *qargs, double *elapsed,
 	cudaHostAlloc((void**)&devErrorArray, batchsize*sizeof(int), cudaHostAllocMapped);
 	memset(devErrorArray, 0, batchsize*sizeof(int));
 
-	/* both kernels run on the default stream, so complete_one starts after read_one */
+	/* both kernels run on the default stream, so gpu_complete_batch starts after gpu_submit_batch */
 	const auto start = std::chrono::steady_clock::now();
 	int errorcode;
 	gpu_submit_batch<<<1, batchsize>>>(*q, (*qargs), batchsize);
 	cudaError_t err = cudaGetLastError();
 
 	if(err != cudaSuccess){
-			fprintf(stderr, "Launch failure of read_one %s\n", cudaGetErrorString(err));
+			fprintf(stderr, "Launch failure of gpu_submit_batch %s\n", cudaGetErrorString(err));
 			cudaFreeHost(devErrorArray);
 			return -1;
 	}
@@ -234,7 +243,7 @@ extern "C" int gpu_io_host(struct gpu_qpair *q, qargs_t *qargs, double *elapsed,
 	cudaError_t err2 = cudaGetLastError();
 
 	if(err2 != cudaSuccess){
-			fprintf(stderr, "Launch failure of complete_one %s\n", cudaGetErrorString(err2));
+			fprintf(stderr, "Launch failure of gpu_complete_batch %s\n", cudaGetErrorString(err2));
 			cudaFreeHost(devErrorArray);
 			q->cq_dead_flag = 1;
 			return -1;

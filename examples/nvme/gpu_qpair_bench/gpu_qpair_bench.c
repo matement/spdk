@@ -251,6 +251,7 @@ bench(void)
 	struct ns_entry		*ns_entry;
 	struct gpu_qpair	q;
 	struct spdk_nvme_qpair	*gpu_qp;
+	volatile struct spdk_nvme_cpl	*host_cpl;
 	void			*batch_buff;
 	void			*ref_buff;
 	uint64_t		want;
@@ -282,6 +283,8 @@ bench(void)
 		}
 		q.ns = spdk_nvme_ns_get_num_sectors(ns_entry->ns);
 
+		/* translate_to_gpu swaps q.cpl for the device pointer; keep the CPU one */
+		host_cpl = q.cpl;
 		rc = translate_to_gpu(&q);
 		if (rc != 0) {
 			printf("translate_to_gpu failed: %d\n", rc);
@@ -320,7 +323,7 @@ bench(void)
 free_buffers:
 		spdk_free(batch_buff);
 		spdk_free(ref_buff);
-		memset((void *)q.cpl, 0, q.size * sizeof(q.cpl[0]));
+		memset((void *)host_cpl, 0, q.size * sizeof(q.cpl[0]));
 free_qpairs:
 		spdk_nvme_ctrlr_free_io_qpair(gpu_qp);
 		spdk_nvme_ctrlr_free_io_qpair(ns_entry->qpair);

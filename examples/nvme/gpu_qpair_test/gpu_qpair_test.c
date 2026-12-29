@@ -14,6 +14,7 @@
 #include "spdk/string.h"
 #include "spdk/log.h"
 #include "spdk_internal/gpu_qpair.h"
+#include "../../../lib/nvme/gpu_funcs.h"
 #define DATA_BUFFER_STRING "Hello world!"
 
 struct ctrlr_entry {
@@ -284,6 +285,8 @@ hello_world(void)
 		printf("sq doorbell=%p cq doorbell=%p\n",
 		       (void *)q.gpu_sq_tdbl, (void *)q.gpu_cq_hdbl);
 
+		/* translate_to_gpu swaps q.cpl for the device pointer; keep the CPU one */
+		volatile struct spdk_nvme_cpl *host_cpl = q.cpl;
 		rc = translate_to_gpu(&q);
 		if (rc != 0) {
 			printf("translate_to_gpu failed: %d\n", rc);
@@ -393,8 +396,8 @@ hello_world(void)
                 }
                 printf("GPU read: '%.64s'\n", (char *)gpu_buf);
                 printf("completion: cid=%u p=%u sct=%u sc=%u\n",
-                       q.cpl[0].cid, q.cpl[0].status.p,
-                       q.cpl[0].status.sct, q.cpl[0].status.sc);
+                       host_cpl[0].cid, host_cpl[0].status.p,
+                       host_cpl[0].status.sct, host_cpl[0].status.sc);
 
 		int itterations = 600;
 		/*
@@ -632,7 +635,7 @@ hello_world(void)
 		/*bring the queue to a normal state*/
 		q.phase ^= 1;
 		q.cq_dead_flag = 0;
-		*q.gpu_cq_hdbl = q.cq_head;
+		gpu_mmio_write(q.gpu_cq_hdbl, q.cq_head);
 
 		printf("---------- WRITE TEST START ----------\n");
 		uint64_t write_lba = 1024;
@@ -771,7 +774,7 @@ hello_world(void)
 
 
 
-		memset((void *)q.cpl, 0, q.size * sizeof(q.cpl[0]));
+		memset((void *)host_cpl, 0, q.size * sizeof(q.cpl[0]));
 		 /* ---- [4] NEW: free the GPU's queue pair and buffer ---- */
                 spdk_nvme_ctrlr_free_io_qpair(gpu_qp);
 		spdk_nvme_ctrlr_free_io_qpair(ns_entry->qpair);
