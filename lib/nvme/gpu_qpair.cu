@@ -23,7 +23,6 @@ __device__ void build_cmd(struct spdk_nvme_cmd *c, uint16_t cid,
         c->nsid = nsid;                 	/* the namespace */
 }
 
-
 /*
  * GPU kernel (batchsize threads, single block): thread i submits command i at
  * sq_tail+i, with cid/prp1/lba offset by i. Only the last thread rings the
@@ -112,6 +111,111 @@ __global__ void gpu_complete_batch(struct gpu_qpair q, uint16_t cid, uint32_t n,
 	if(i == GPU_POLL_LIMIT){
 		printf("GPU timeout\n");
 		perrorCode[threadIdx.x] = timeoutError;
+	}
+
+	int bad = (uint16_t)(got_cid - cid) >= n || i == GPU_POLL_LIMIT;
+	bad = __syncthreads_or(bad);
+	if(threadIdx.x == 0 && !bad){
+		*(q.gpu_cq_hdbl) = (q.cq_head + n) % q.size;
+	}
+}
+
+/*
+ * GPU kernel (batchsize threads, single block): thread i submits command i at
+ * sq_tail+i, with cid/prp1/lba offset by i. Only the last thread rings the
+ * SQ tail doorbell, once for the whole batch.
+ * q is passed by value, so sq_tail is NOT advanced here; the host does it.
+ */
+__global__ void gpu_submit_batch_concurrent(struct gpu_qpair *queue_arr, qargs_t *qargs_arr, int batchsize){
+	struct gpu_qpair q = queue_arr[blockIdx.x];
+	qargs_t args = qargs_arr[blockIdx.x];
+
+	uint64_t slot = q.sq_tail + threadIdx.x;
+	if(q.cq_dead_flag == 1){
+		printf("the cq is dead. Cannot continue\n");
+		return;
+	}
+	struct spdk_nvme_cmd local;
+	
+	uint32_t nblock = args.nblock;
+
+	uint16_t cid = args.cid + threadIdx.x;
+	uint64_t prp1 = args.prp1 + threadIdx.x*prpstride;
+	uint64_t lba = args.lba + threadIdx.x*nblock;
+
+	uint16_t opc = args.opc;
+	uint32_t nsid = args.nsid;
+
+	/* build in registers, then copy the whole entry into the SQ slot */
+	build_cmd(&local, cid, prp1, lba, opc, nsid, nblock);
+	q.cmd[slot%q.size] = local;
+
+	__threadfence_system();		/* SQ entry must be visible to the device before the doorbell */
+	__syncthreads();		/* every thread's entry is written before the doorbell below */
+	
+	if(threadIdx.x == batchsize-1){
+		slot = (q.sq_tail + batchsize)%q.size;
+		*q.gpu_sq_tdbl = slot;	/* ring SQ tail doorbell -> controller fetches the command */
+	}		
+}
+
+
+
+/*
+ * GPU kernel (n threads, single block): thread i waits for the completion at
+ * cq_head+i (phase flips past the end of the ring), then checks its status and
+ * that its cid is in [cid, cid+n). Errors go to perrorCode[i] (host-mapped memory).
+ * Thread 0 rings the CQ head doorbell once for the whole batch, but not after a
+ * cid error or timeout: those CQEs may not have been posted yet.
+ * q is passed by value, so cq_head/phase are NOT advanced here; the host does it.
+ */
+__global__ void gpu_complete_batch_concurrent(struct gpu_qpair *queue_arr, qargs_t *qargs_arr, uint32_t n, int* perrorCode){
+	struct gpu_qpair q = queue_arr[blockIdx.x];
+	qargs_t args = qargs_arr[blockIdx.x];
+	
+	uint16_t cid = args.cid;
+	uint16_t head = q.cq_head;
+	uint8_t phase = q.phase;
+	
+	int pos = head + threadIdx.x;
+	int slot = pos % q.size;
+	int globalIdx = threadIdx.x + blockIdx.x*blockDim.x;
+	if(pos>=q.size)
+		phase ^= 1;
+	
+	/* CQE dword 3: cid[15:0] phase[16] sc[24:17] sct[27:25]; one volatile load
+	 * so phase, cid and status all come from the same read */
+	volatile uint32_t *dw3 = (volatile uint32_t *)&q.cpl[slot] + 3;
+	uint32_t v = 0;
+	int i = 0;
+	
+	while(i < GPU_POLL_LIMIT){
+		v = *dw3;
+		if(((v >> 16) & 1) == phase){
+			break;
+		}
+		i++;
+	}
+	
+	__threadfence_system();
+
+	uint16_t got_cid = v & 0xFFFF;
+	uint32_t sc = (v >> 17) & 0xFF;
+	uint32_t sct = (v >> 25) & 0x7;
+
+	/* uint16_t subtraction keeps the range check correct when cids wrap */
+
+	if(sc != 0 || sct != 0){
+		printf("status error sc %u sct %u\n", sc, sct);
+		perrorCode[globalIdx] = statusError;
+	}
+	if((uint16_t)(got_cid - cid) >= n){
+		printf("cid %u outside batch [%u, %u) head %u phase %u\n", got_cid, cid, cid + n, head, phase);
+		perrorCode[globalIdx] = cidError;
+	}
+	if(i == GPU_POLL_LIMIT){
+		printf("GPU timeout\n");
+		perrorCode[globalIdx] = timeoutError;
 	}
 
 	int bad = (uint16_t)(got_cid - cid) >= n || i == GPU_POLL_LIMIT;
@@ -349,75 +453,84 @@ extern "C" int gpu_io_host1(struct gpu_qpair *queue_arr, qargs_t *qargs_arr, dou
 				return flushArgError;
 			}
 		}
-	
+	}
 
 	int *devErrorArray;
-	cudaHostAlloc((void**)&devErrorArray, batchsize*sizeof(int), cudaHostAllocMapped);
-	memset(devErrorArray, 0, batchsize*sizeof(int));
+	cudaHostAlloc((void**)&devErrorArray, blockcount*batchsize*sizeof(int), cudaHostAllocMapped);
+	memset(devErrorArray, 0, blockcount*batchsize*sizeof(int));
 
 	/* both kernels run on the default stream, so gpu_complete_batch starts after gpu_submit_batch */
 	const auto start = std::chrono::steady_clock::now();
 	int errorcode;
-	gpu_submit_batch<<<1, batchsize>>>(*q, (*qargs), batchsize);
+	gpu_submit_batch_concurrent<<<blockcount, batchsize>>>(queue_arr, qargs_arr, batchsize);
 	cudaError_t err = cudaGetLastError();
+
+	gpu_complete_batch_concurrent<<<blockcount, batchsize>>>(queue_arr, qargs_arr, batchsize, devErrorArray);
+	cudaError_t err2 = cudaGetLastError();
+
+	cudaError_t err3 = cudaDeviceSynchronize();
 
 	if(err != cudaSuccess){
 			fprintf(stderr, "Launch failure of gpu_submit_batch %s\n", cudaGetErrorString(err));
 			cudaFreeHost(devErrorArray);
 			return -1;
 	}
-	q->sq_tail = (q->sq_tail+batchsize)%q->size;
-
+	for(int i = 0; i<blockcount; ++i){
+		queue_arr[i].sq_tail = (queue_arr[i].sq_tail+batchsize)%queue_arr[i].size;
+	}
 	int statusErrorFlag = 0; 
-	
-	gpu_complete_batch<<<1, batchsize>>>(*q, qargs->cid, batchsize, devErrorArray);
-	cudaError_t err2 = cudaGetLastError();
+
 
 	if(err2 != cudaSuccess){
 			fprintf(stderr, "Launch failure of gpu_complete_batch %s\n", cudaGetErrorString(err2));
 			cudaFreeHost(devErrorArray);
-			q->cq_dead_flag = 1;
+			for(int i = 0; i<blockcount; ++i){
+				queue_arr[i].cq_dead_flag = 1;
+			}
 			return -1;
 	}
-	err = cudaDeviceSynchronize();
-	if(err != cudaSuccess){
+
+	if(err3 != cudaSuccess){
 		fprintf(stderr, "Kernel failure %s\n", cudaGetErrorString(err));
 		cudaFreeHost(devErrorArray);
-		q->cq_dead_flag = 1;
-
+		for(int i = 0; i<blockcount; ++i){
+				queue_arr[i].cq_dead_flag = 1;
+		}
 		return -1;
 	}
 	const auto end = std::chrono::steady_clock::now();
 	(*elapsed) = std::chrono::duration<double, std::micro>(end-start).count();
 
-	int new_head = (q->cq_head+batchsize)%q->size;
-	if(new_head < q->cq_head){
-		q->phase ^= 1;
+	for(int i = 0; i<blockcount; i++){
+		struct gpu_qpair *q = &queue_arr[i];
+		int new_head = (q->cq_head+batchsize)%q->size;
+		if(new_head < q->cq_head){
+			q->phase ^= 1;
+		}
+		q->cq_head = new_head;
+
+		for(int j = 0; i<batchsize; ++i){
+			errorcode = devErrorArray[i * batchsize + j];
+		
+			if(errorcode == cidError){
+				printf("Cid mismatch\n");
+				q->cq_dead_flag = 1;
+				cudaFreeHost(devErrorArray);
+
+				return -1;
+			}
+			if(errorcode == timeoutError){
+				/* command was submitted (tail doorbell rung) but no CQE was consumed */
+				q->cq_dead_flag = 1;
+				cudaFreeHost(devErrorArray);
+
+				return -1;
+			}
+			if(errorcode == statusError){
+				statusErrorFlag = 1;
+			}
+		}
 	}
-	q->cq_head = new_head;
-
-	for(int i = 0; i<batchsize; ++i){
-		errorcode = devErrorArray[i];
-	
-		if(errorcode == cidError){
-			printf("Cid mismatch\n");
-			q->cq_dead_flag = 1;
-			cudaFreeHost(devErrorArray);
-
-			return -1;
-		}
-		if(errorcode == timeoutError){
-			/* command was submitted (tail doorbell rung) but no CQE was consumed */
-			q->cq_dead_flag = 1;
-			cudaFreeHost(devErrorArray);
-
-			return -1;
-		}
-		if(errorcode == statusError){
-			statusErrorFlag = 1;
-		}
-	}
-	
 	
 	if(statusErrorFlag == 1){
 		cudaFreeHost(devErrorArray);
@@ -425,7 +538,6 @@ extern "C" int gpu_io_host1(struct gpu_qpair *queue_arr, qargs_t *qargs_arr, dou
 	}
 	
 	cudaFreeHost(devErrorArray);
-	}
 	return 0;
 	
 }
