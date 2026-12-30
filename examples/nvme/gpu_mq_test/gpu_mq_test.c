@@ -202,8 +202,7 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 	arg_arr[0] = (qargs_t){101, buf_phys1, 0, gpu_read, nsid, 1}; 
 	arg_arr[1] = (qargs_t){201, buf_phys2, 1024, gpu_write, nsid, 1};
 
-	int error_read = gpu_io_host(gq1.q, &arg_arr[0], &elapsed1, batchsize);
-	int error_write = gpu_io_host(gq2.q, &arg_arr[1], &elapsed2, batchsize);
+	int error_read = gpu_io_host1(queue_arr, arg_arr, &elapsed1, batchsize, 2, nqueues);
 
 	for(int i = 0; i<batchsize; i++){
 		if(spdk_read_blocks(ns, cpu_qp, (char *)ref_buff1 + i*0x1000, i, 1)){
@@ -220,7 +219,7 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 		printf("read pass\n");
 	}
 
-	printf(error_write == success ? "write pass\n" : "write fail\n");
+	//printf(error_write == success ? "write pass\n" : "write fail\n");
 
 	out:
 	cleanup_gpu_queue(&gq1);

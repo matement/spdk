@@ -52,6 +52,8 @@ int translate_to_gpu(struct gpu_qpair *q);
 int gpu_io_host(struct gpu_qpair *q, qargs_t *qargs, double *elapsed, uint32_t batchsize);
 int gpu_set_qpairs(struct spdk_nvme_ctrlr *ctrlr, struct gpu_qpair **queue_arr, uint32_t *queue_count, const uint32_t reserved);
 int gpu_set_qargs(qargs_t **qargs, uint32_t argcount);
+int gpu_io_host1(struct gpu_qpair *queue_arr, qargs_t *qargs_arr, double *elapsed, uint32_t batchsize, uint32_t blockcount, uint32_t nqueues);
+
 #ifdef __cplusplus
 }
 #endif

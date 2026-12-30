@@ -295,7 +295,141 @@ extern "C" int gpu_io_host(struct gpu_qpair *q, qargs_t *qargs, double *elapsed,
 	
 	cudaFreeHost(devErrorArray);
 	return 0;
-}	
+}
+
+extern "C" int gpu_io_host1(struct gpu_qpair *queue_arr, qargs_t *qargs_arr, double *elapsed, 
+	uint32_t batchsize, uint32_t blockcount, uint32_t nqueues)
+{
+
+	/* ---- argument checks ---- */
+	for(int i = 0; i<blockcount; ++i){
+		struct gpu_qpair *q = &queue_arr[i];
+		qargs_t *qargs = &qargs_arr[i];
+
+		if(q->cq_dead_flag == 1){
+			printf("the cq is dead. Cannot continue\n", i);
+			return -1;
+		}
+
+		if(qargs->opc>0xff){
+			printf("[%d]: opc>0xff\n", i);
+			return driverError;
+		}
+		if(qargs->opc != SPDK_NVME_OPC_READ && qargs->opc != SPDK_NVME_OPC_WRITE && qargs->opc != SPDK_NVME_OPC_FLUSH){
+			printf("[%d]: opc not read or write or flush\n", i);
+			return driverError;
+		}
+		if(qargs->nblock<=0){
+			printf("[%d]: wrong count of blocks\n", i);
+			return driverError;
+		}
+		if(qargs->lba>=q->ns){
+			printf("[%d]: out of bounds sector\n", i);
+			return outOfRangeError;
+		}
+		uint64_t total = (uint64_t)batchsize*qargs->nblock;
+
+		if(total > q->ns-(qargs->lba)){
+			printf("[%d]: not enough boxes left\n", i);
+			return outOfRangeError;
+		}
+		if(batchsize<1 || batchsize >= q->size){
+			printf("[%d]: wrong batchsize\n", i);
+			return outOfRangeError;
+		}
+		if(qargs->opc == SPDK_NVME_OPC_WRITE){
+			if(qargs->lba < 1024 || qargs->lba + total > write_window){
+				printf("[%d]: write out of bounds\n", i);
+				return writeOutOfBoundsError;
+			}
+		}
+		if(qargs->opc == SPDK_NVME_OPC_FLUSH){
+			if(qargs->lba != 0 || qargs->prp1 != 0 || qargs->nblock != 1 || batchsize != 1){
+				printf("[%d]: wrong values of arguments when doing flush\n", i);
+				return flushArgError;
+			}
+		}
+	
+
+	int *devErrorArray;
+	cudaHostAlloc((void**)&devErrorArray, batchsize*sizeof(int), cudaHostAllocMapped);
+	memset(devErrorArray, 0, batchsize*sizeof(int));
+
+	/* both kernels run on the default stream, so gpu_complete_batch starts after gpu_submit_batch */
+	const auto start = std::chrono::steady_clock::now();
+	int errorcode;
+	gpu_submit_batch<<<1, batchsize>>>(*q, (*qargs), batchsize);
+	cudaError_t err = cudaGetLastError();
+
+	if(err != cudaSuccess){
+			fprintf(stderr, "Launch failure of gpu_submit_batch %s\n", cudaGetErrorString(err));
+			cudaFreeHost(devErrorArray);
+			return -1;
+	}
+	q->sq_tail = (q->sq_tail+batchsize)%q->size;
+
+	int statusErrorFlag = 0; 
+	
+	gpu_complete_batch<<<1, batchsize>>>(*q, qargs->cid, batchsize, devErrorArray);
+	cudaError_t err2 = cudaGetLastError();
+
+	if(err2 != cudaSuccess){
+			fprintf(stderr, "Launch failure of gpu_complete_batch %s\n", cudaGetErrorString(err2));
+			cudaFreeHost(devErrorArray);
+			q->cq_dead_flag = 1;
+			return -1;
+	}
+	err = cudaDeviceSynchronize();
+	if(err != cudaSuccess){
+		fprintf(stderr, "Kernel failure %s\n", cudaGetErrorString(err));
+		cudaFreeHost(devErrorArray);
+		q->cq_dead_flag = 1;
+
+		return -1;
+	}
+	const auto end = std::chrono::steady_clock::now();
+	(*elapsed) = std::chrono::duration<double, std::micro>(end-start).count();
+
+	int new_head = (q->cq_head+batchsize)%q->size;
+	if(new_head < q->cq_head){
+		q->phase ^= 1;
+	}
+	q->cq_head = new_head;
+
+	for(int i = 0; i<batchsize; ++i){
+		errorcode = devErrorArray[i];
+	
+		if(errorcode == cidError){
+			printf("Cid mismatch\n");
+			q->cq_dead_flag = 1;
+			cudaFreeHost(devErrorArray);
+
+			return -1;
+		}
+		if(errorcode == timeoutError){
+			/* command was submitted (tail doorbell rung) but no CQE was consumed */
+			q->cq_dead_flag = 1;
+			cudaFreeHost(devErrorArray);
+
+			return -1;
+		}
+		if(errorcode == statusError){
+			statusErrorFlag = 1;
+		}
+	}
+	
+	
+	if(statusErrorFlag == 1){
+		cudaFreeHost(devErrorArray);
+		return -1;
+	}
+	
+	cudaFreeHost(devErrorArray);
+	}
+	return 0;
+	
+}
+
 
 extern "C" int gpu_set_qpairs(struct spdk_nvme_ctrlr *ctrlr, struct gpu_qpair **queue_arr, uint32_t *queue_count, const uint32_t reserved){
 	const struct spdk_nvme_ctrlr_opts * options = spdk_nvme_ctrlr_get_opts(ctrlr);	
