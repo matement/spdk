@@ -402,7 +402,7 @@ extern "C" int gpu_io_host(struct gpu_qpair *q, qargs_t *qargs, double *elapsed,
 }
 
 extern "C" int gpu_io_host1(struct gpu_qpair *queue_arr, qargs_t *qargs_arr, double *elapsed, 
-	uint32_t batchsize, uint32_t blockcount, uint32_t nqueues)
+	uint32_t batchsize, uint32_t blockcount)
 {
 
 	/* ---- argument checks ---- */
@@ -509,7 +509,7 @@ extern "C" int gpu_io_host1(struct gpu_qpair *queue_arr, qargs_t *qargs_arr, dou
 		}
 		q->cq_head = new_head;
 
-		for(int j = 0; i<batchsize; ++i){
+		for(int j = 0; j<batchsize; ++j){
 			errorcode = devErrorArray[i * batchsize + j];
 		
 			if(errorcode == cidError){
