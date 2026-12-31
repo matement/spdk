@@ -11,12 +11,23 @@
 
 #include <cuda_runtime_api.h>
 
+/* GPU queues to use at most; one more I/O queue is kept for the CPU */
+#define MAX_GPU_QUEUES 15
+#define CPU_QUEUES 1
+
+/* rounds left out of the timing statistics */
+#define WARMUP_ROUNDS 10
+
 typedef struct gpu_queue {
 	struct spdk_nvme_qpair		*qpair;
 	struct gpu_qpair		*q;
 	struct spdk_nvme_cmd		*host_cmd;
 	volatile struct spdk_nvme_cpl	*host_cpl;
 	bool				registered;
+	void				*buf;		/* data buffer, one page per command */
+	uint64_t			buf_phys;
+	uint64_t			lba;		/* first LBA of this queue's batch */
+	bool				is_write;
 }gpu_queue_t;
 
 static bool
@@ -59,6 +70,21 @@ select_namespace(struct spdk_nvme_ctrlr *ctrlr)
 	       spdk_nvme_ns_get_num_sectors(ns));
 
 	return ns;
+}
+
+static int
+comp(const void *a, const void *b)
+{
+	double x = *(const double *)a;
+	double y = *(const double *)b;
+
+	if (x < y) {
+		return -1;
+	}
+	if (x > y) {
+		return 1;
+	}
+	return 0;
 }
 
 static void
@@ -146,28 +172,52 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 	struct gpu_qpair *queue_arr = NULL;
 	uint32_t nqueues;
 	uint32_t nsid = spdk_nvme_ns_get_id(ns);
-	int batchsize = 8;
+	uint32_t batchsize = 8;
 	uint64_t want = (uint64_t)batchsize*0x1000;
-	uint64_t buffersize = want;
-	gpu_queue_t gq1 = {}, gq2 = {};
+	gpu_queue_t gq[MAX_GPU_QUEUES] = {};
 	struct spdk_nvme_qpair *cpu_qp = NULL;
 	qargs_t *arg_arr = NULL;
 	uint64_t write_lba = 1024;
 	uint32_t ss = spdk_nvme_ns_get_sector_size(ns);
-	void *buff1 = NULL, *ref_buff1 = NULL, *buff2 = NULL, *readback = NULL;
+	char *ref_buff = NULL, *readback = NULL;
 	int nrounds = 100;
+	double elapsed = 0.0;
+	double *elapsed_arr = NULL;
 
-
-	int error = gpu_set_qpairs(ctrlr, &queue_arr, &nqueues, 1);
+	int error = gpu_set_qpairs(ctrlr, &queue_arr, &nqueues, CPU_QUEUES);
 	if(error != success){
 		printf("something went wrong\n");
 		goto out;
 	}
 
-	gq1.q = &queue_arr[0];
-	gq2.q = &queue_arr[1];
-	setup_gpu_queue(ctrlr, ns, &gq1);
-	setup_gpu_queue(ctrlr, ns, &gq2);
+	/* the controller may offer fewer queues than we want */
+	nqueues = spdk_min(nqueues, MAX_GPU_QUEUES);
+	printf("Using %" PRIu32 " GPU queues and %d CPU queue\n", nqueues, CPU_QUEUES);
+
+	/* even queues read, odd queues write; every queue has its own buffer and LBA range */
+	for(uint32_t q = 0; q < nqueues; q++){
+		uint64_t buffersize = want;
+
+		gq[q].q = &queue_arr[q];
+		if(setup_gpu_queue(ctrlr, ns, &gq[q]) != 0){
+			printf("Couldnt set up gpu queue %" PRIu32 "\n", q);
+			goto out;
+		}
+
+		gq[q].is_write = q % 2 == 1;
+		gq[q].lba = (gq[q].is_write ? write_lba : 0) + (uint64_t)q*batchsize;
+
+		gq[q].buf = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
+		if(gq[q].buf == NULL){
+			printf("Couldnt allocate buffer of queue %" PRIu32 "\n", q);
+			goto out;
+		}
+		gq[q].buf_phys = spdk_vtophys(gq[q].buf, &buffersize);
+		if(gq[q].buf_phys == SPDK_VTOPHYS_ERROR || buffersize < want){
+			printf("Buffer of queue %" PRIu32 " is not physically contiguous\n", q);
+			goto out;
+		}
+	}
 
 	cpu_qp = spdk_nvme_ctrlr_alloc_io_qpair(ctrlr, NULL, 0);
 	if(cpu_qp == NULL){
@@ -175,92 +225,111 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 		goto out;
 	}
 
-	buff1 = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
-	ref_buff1 = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
-	buff2 = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
+	ref_buff = spdk_zmalloc(nqueues*want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
 	readback = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
-	if(buff1 == NULL || ref_buff1 == NULL || buff2 == NULL || readback == NULL){
+	if(ref_buff == NULL || readback == NULL){
 		printf("Couldnt allocate buffers\n");
 		goto out;
 	}
 
-	/* same fill as buff1, so the bytes past each sector also match in the memcmp */
-	memset(ref_buff1, 0xaa, want);
+	/* same fill as the read buffers, so the bytes past each sector also match in the memcmp */
+	memset(ref_buff, 0xaa, nqueues*want);
 
-	uint64_t buf_phys1 = spdk_vtophys(buff1, &buffersize);
-	buffersize = want;
-	uint64_t buf_phys2 = spdk_vtophys(buff2, &buffersize);
-	if(buf_phys1 == SPDK_VTOPHYS_ERROR || buf_phys2 == SPDK_VTOPHYS_ERROR){
-		goto out;
-	}
-
-	double elapsed1, elapsed2;
-	elapsed1 = 0;
-	elapsed2 = 0;
-	
 	error = gpu_set_qargs(&arg_arr, nqueues);
 	if(error != success){
 		printf("couldnt allocate argument array\n");
 		goto out;
 	}
 
-	/* LBAs 0..batchsize-1 are never written by this test, so read the reference once */
-	for(int i = 0; i<batchsize; i++){
-		if(spdk_read_blocks(ns, cpu_qp, (char *)ref_buff1 + i*0x1000, i, 1)){
-			printf("reference couldnt get data for read\n");
-			goto out;
+	/* the LBAs of the read queues are never written by this test, so read the reference once */
+	for(uint32_t q = 0; q < nqueues; q++){
+		if(gq[q].is_write){
+			continue;
 		}
+		for(uint32_t j = 0; j < batchsize; j++){
+			if(spdk_read_blocks(ns, cpu_qp, ref_buff + q*want + j*0x1000, gq[q].lba + j, 1)){
+				printf("reference couldnt get data for read\n");
+				goto out;
+			}
+		}
+	}
+
+	elapsed_arr = calloc(nrounds, sizeof(double));
+	if(elapsed_arr == NULL){
+		printf("Couldnt allocate elapsed array\n");
+		goto out;
 	}
 
 	/* repeat so the SQ/CQ rings wrap around and the phase bit flips */
 	for(int round = 0; round < nrounds; round++){
-		memset(buff1, 0xaa, want);
-		memset(buff2, round, want);
+		for(uint32_t q = 0; q < nqueues; q++){
+			/* the write pattern differs per queue and per round */
+			memset(gq[q].buf, gq[q].is_write ? (int)(round + q*17) : 0xaa, want);
 
-		arg_arr[0] = (qargs_t){101 + round*batchsize, buf_phys1, 0, gpu_read, nsid, 1};
-		arg_arr[1] = (qargs_t){201 + round*batchsize, buf_phys2, write_lba, gpu_write, nsid, 1};
+			arg_arr[q] = (qargs_t){1 + round*batchsize, gq[q].buf_phys, gq[q].lba,
+					       gq[q].is_write ? gpu_write : gpu_read, nsid, 1};
+		}
 
-		error = gpu_io_host1(queue_arr, arg_arr, &elapsed1, batchsize, 2);
+		error = gpu_io_host1(queue_arr, arg_arr, &elapsed, batchsize, nqueues);
 		if(error != success){
 			printf("round %d: gpu_io_host1 failed: %d\n", round, error);
 			goto out;
 		}
 
-		if(memcmp(ref_buff1, buff1, want) != 0){
-			printf("round %d: read fail\n", round);
-			goto out;
-		}
-
-		/* read the written blocks back with the CPU and compare one sector each */
-		for(int j = 0; j < batchsize; j++){
-			char *w = (char *)buff2 + j*0x1000;
-			char *r = (char *)readback + j*0x1000;
-
-			if(spdk_read_blocks(ns, cpu_qp, r, write_lba + j, 1)){
-				printf("round %d: read back of LBA %" PRIu64 " failed\n", round, write_lba + j);
-				goto out;
+		for(uint32_t q = 0; q < nqueues; q++){
+			if(!gq[q].is_write){
+				if(memcmp(ref_buff + q*want, gq[q].buf, want) != 0){
+					printf("round %d: queue %" PRIu32 ": read fail\n", round, q);
+					goto out;
+				}
+				continue;
 			}
-			if(memcmp(w, r, ss) != 0){
-				printf("round %d: write fail at LBA %" PRIu64 "\n", round, write_lba + j);
-				goto out;
+
+			/* read the written blocks back with the CPU and compare one sector each */
+			for(uint32_t j = 0; j < batchsize; j++){
+				char *w = (char *)gq[q].buf + j*0x1000;
+				char *r = readback + j*0x1000;
+				uint64_t lba = gq[q].lba + j;
+
+				if(spdk_read_blocks(ns, cpu_qp, r, lba, 1)){
+					printf("round %d: queue %" PRIu32 ": read back of LBA %" PRIu64 " failed\n",
+					       round, q, lba);
+					goto out;
+				}
+				if(memcmp(w, r, ss) != 0){
+					printf("round %d: queue %" PRIu32 ": write fail at LBA %" PRIu64 "\n",
+					       round, q, lba);
+					goto out;
+				}
 			}
 		}
+		elapsed_arr[round] = elapsed;
+		elapsed = 0.0;
 	}
-	printf("all %d rounds pass\n", nrounds);
+	printf("all %d rounds pass on %" PRIu32 " GPU queues\n", nrounds, nqueues);
+
+	/* ignore the warm up rounds */
+	double *s = elapsed_arr + WARMUP_ROUNDS;
+	int cnt = nrounds - WARMUP_ROUNDS;
+	qsort(s, cnt, sizeof(double), comp);
+	double median = (s[cnt/2-1] + s[cnt/2])/2;
+	double p99 = s[(cnt*99)/100];
+	double min = s[0];
+
+	printf("batch cnt = %d, fastest = %.2lf microsec, median = %.2lf microsec, 99th%% = %.2lf microsec, median/IO = %.2lf microsec\n",
+	       cnt, min, median, p99, median / (batchsize*nqueues));
 
 	out:
-	cleanup_gpu_queue(&gq1);
-	cleanup_gpu_queue(&gq2);
+	for(uint32_t q = 0; q < MAX_GPU_QUEUES; q++){
+		cleanup_gpu_queue(&gq[q]);
+		spdk_free(gq[q].buf);
+	}
 	spdk_nvme_ctrlr_free_io_qpair(cpu_qp);
 	cudaFreeHost(queue_arr);
 	cudaFreeHost(arg_arr);
-	spdk_free(buff1);
-	spdk_free(ref_buff1);
-	spdk_free(buff2);
+	spdk_free(ref_buff);
 	spdk_free(readback);
-	
-	return;
-
+	free(elapsed_arr);
 }
 
 static void
