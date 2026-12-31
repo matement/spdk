@@ -7,6 +7,8 @@
 #define GPU_POLL_LIMIT 1000000
 /* Byte offset between consecutive commands' buffers in a batch (one page each). */
 #define prpstride 4096
+/* CUDA's limit on threads per block, so also on commands per batch */
+#define MAX_BLOCK_THREADS 1024
 #define write_window (1024 + 8 * 0x1000)
 /* Fill one NVMe submission entry (64B): read, write or flush. */
 __device__ void build_cmd(struct spdk_nvme_cmd *c, uint16_t cid,
@@ -172,7 +174,9 @@ __global__ void gpu_submit_batch_concurrent(struct gpu_qpair *queue_arr, qargs_t
 /*
  * GPU kernel (n threads, single block): thread i waits for the completion at
  * cq_head+i (phase flips past the end of the ring), then checks its status and
- * that its cid is in [cid, cid+n). Errors go to perrorCode[i] (host-mapped memory).
+ * that its cid is in [cid, cid+n) and was not already returned by another thread's CQE
+ * (n CQEs in range without duplicates = every command completed exactly once).
+ * Errors go to perrorCode[i] (host-mapped memory).
  * Thread 0 rings the CQ head doorbell once for the whole batch, but not after a
  * cid error or timeout: those CQEs may not have been posted yet.
  * q is passed by value, so cq_head/phase are NOT advanced here; the host does it.
@@ -191,6 +195,11 @@ __global__ void gpu_complete_batch_concurrent(struct gpu_qpair *queue_arr, qargs
 	if(pos>=q.size)
 		phase ^= 1;
 	
+	__shared__ uint32_t seen[MAX_BLOCK_THREADS / 32];	/* one bit per cid of the batch */
+	if(threadIdx.x < MAX_BLOCK_THREADS / 32)
+		seen[threadIdx.x] = 0;
+	__syncthreads();
+
 	/* CQE dword 3: cid[15:0] phase[16] sc[24:17] sct[27:25]; one volatile load
 	 * so phase, cid and status all come from the same read */
 	volatile uint32_t *dw3 = (volatile uint32_t *)&q.cpl[slot] + 3;
@@ -221,12 +230,22 @@ __global__ void gpu_complete_batch_concurrent(struct gpu_qpair *queue_arr, qargs
 		printf("cid %u outside batch [%u, %u) head %u phase %u\n", got_cid, cid, cid + n, head, phase);
 		perrorCode[globalIdx] = cidError;
 	}
+	int dup = 0;
+	if((uint16_t)(got_cid - cid) < n && i < GPU_POLL_LIMIT){
+		uint32_t idx = (uint16_t)(got_cid - cid);
+		uint32_t bit = 1u << (idx % 32);
+		if(atomicOr(&seen[idx / 32], bit) & bit){
+			printf("cid %u completed twice, queue %u slot %d\n", got_cid, blockIdx.x, slot);
+			perrorCode[globalIdx] = cidError;
+			dup = 1;
+		}
+	}
 	if(i == GPU_POLL_LIMIT){
 		printf("GPU timeout\n");
 		perrorCode[globalIdx] = timeoutError;
 	}
 
-	int bad = (uint16_t)(got_cid - cid) >= n || i == GPU_POLL_LIMIT;
+	int bad = (uint16_t)(got_cid - cid) >= n || i == GPU_POLL_LIMIT || dup;
 	bad = __syncthreads_or(bad);
 	if(threadIdx.x == 0 && !bad){
 		*(q.gpu_cq_hdbl) = (q.cq_head + n) % q.size;

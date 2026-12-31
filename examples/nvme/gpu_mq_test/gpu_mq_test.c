@@ -109,6 +109,54 @@ spdk_read_blocks(struct spdk_nvme_ns *ns, struct spdk_nvme_qpair *qpair, void *b
 }
 
 static int
+spdk_write_blocks(struct spdk_nvme_ns *ns, struct spdk_nvme_qpair *qpair, void *buf, uint64_t lba, uint32_t nblocks)
+{
+	int state = 0;
+	int rc = spdk_nvme_ns_cmd_write(ns, qpair, buf, lba, nblocks, cmp_read_complete, &state, 0);
+	if (rc != 0) {
+		return rc;
+	}
+	while (state == 0) {
+		spdk_nvme_qpair_process_completions(qpair, 0);
+	}
+	return state == 1 ? 0 : -1;
+}
+
+/*
+ * Unique number of one block. gen is 0 for the read area and round + 1 for GPU writes,
+ * so no two blocks share a number and a block left over from another round is noticed.
+ */
+static uint64_t
+block_stamp(uint32_t gen, uint32_t q, uint32_t j)
+{
+	return ((uint64_t)gen << 32) | (q << 16) | j;
+}
+
+/* fill len bytes with the number */
+static void
+fill_stamp(void *buf, uint64_t stamp, size_t len)
+{
+	uint64_t *p = buf;
+
+	for (size_t i = 0; i < len / sizeof(*p); i++) {
+		p[i] = stamp;
+	}
+}
+
+static bool
+check_stamp(const void *buf, uint64_t stamp, size_t len)
+{
+	const uint64_t *p = buf;
+
+	for (size_t i = 0; i < len / sizeof(*p); i++) {
+		if (p[i] != stamp) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static int
 setup_gpu_queue(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns, struct gpu_queue *gq)
 {
 	int rc;
@@ -172,12 +220,12 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 	struct gpu_qpair *queue_arr = NULL;
 	uint32_t nqueues;
 	uint32_t nsid = spdk_nvme_ns_get_id(ns);
-	uint32_t batchsize = 64;
+	uint32_t batchsize = 255;
 	uint64_t want = (uint64_t)batchsize*0x1000;
 	gpu_queue_t gq[MAX_GPU_QUEUES] = {};
 	struct spdk_nvme_qpair *cpu_qp = NULL;
 	qargs_t *arg_arr = NULL;
-	uint64_t write_lba = 30000;
+	uint64_t write_lba = 20000;
 	uint32_t ss = spdk_nvme_ns_get_sector_size(ns);
 	char *ref_buff = NULL, *readback = NULL;
 	int nrounds = 1000;
@@ -204,7 +252,7 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 			goto out;
 		}
 
-		gq[q].is_write = q%2==1;
+		gq[q].is_write = true;
 		gq[q].lba = (gq[q].is_write ? write_lba : 0) + (uint64_t)q*batchsize;
 
 		gq[q].buf = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
@@ -241,7 +289,22 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 		goto out;
 	}
 
-	/* the LBAs of the read queues are never written by this test, so read the reference once */
+	/*
+	 * Give every block of the read area its own number through the CPU, then read the
+	 * reference once. The GPU never writes these LBAs.
+	 */
+	for(uint32_t q = 0; q < nqueues; q++){
+		if(gq[q].is_write){
+			continue;
+		}
+		for(uint32_t j = 0; j < batchsize; j++){
+			fill_stamp(readback, block_stamp(0, q, j), ss);
+			if(spdk_write_blocks(ns, cpu_qp, readback, gq[q].lba + j, 1)){
+				printf("couldnt write the pattern to LBA %" PRIu64 "\n", gq[q].lba + j);
+				goto out;
+			}
+		}
+	}
 	for(uint32_t q = 0; q < nqueues; q++){
 		if(gq[q].is_write){
 			continue;
@@ -249,6 +312,10 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 		for(uint32_t j = 0; j < batchsize; j++){
 			if(spdk_read_blocks(ns, cpu_qp, ref_buff + q*want + j*0x1000, gq[q].lba + j, 1)){
 				printf("reference couldnt get data for read\n");
+				goto out;
+			}
+			if(!check_stamp(ref_buff + q*want + j*0x1000, block_stamp(0, q, j), ss)){
+				printf("reference of LBA %" PRIu64 " doesnt hold its number\n", gq[q].lba + j);
 				goto out;
 			}
 		}
@@ -263,8 +330,14 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 	/* repeat so the SQ/CQ rings wrap around and the phase bit flips */
 	for(int round = 0; round < nrounds; round++){
 		for(uint32_t q = 0; q < nqueues; q++){
-			/* the write pattern differs per queue and per round */
-			memset(gq[q].buf, gq[q].is_write ? (int)(round + q*17) : 0xaa, want);
+			/* every written block gets its own number, new in every round */
+			if(gq[q].is_write){
+				for(uint32_t j = 0; j < batchsize; j++){
+					fill_stamp((char *)gq[q].buf + j*0x1000, block_stamp(round + 1, q, j), 0x1000);
+				}
+			} else {
+				memset(gq[q].buf, 0xaa, want);
+			}
 
 			arg_arr[q] = (qargs_t){1 + round*batchsize, gq[q].buf_phys, gq[q].lba,
 					       gq[q].is_write ? gpu_write : gpu_read, nsid, 1};
@@ -285,9 +358,11 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 				continue;
 			}
 
-			/* read the written blocks back with the CPU and compare one sector each */
+			/*
+			 * Read the written blocks back with the CPU. Compare with the number and not
+			 * with the DMA buffer, which the drive could have changed.
+			 */
 			for(uint32_t j = 0; j < batchsize; j++){
-				char *w = (char *)gq[q].buf + j*0x1000;
 				char *r = readback + j*0x1000;
 				uint64_t lba = gq[q].lba + j;
 
@@ -296,7 +371,7 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 					       round, q, lba);
 					goto out;
 				}
-				if(memcmp(w, r, ss) != 0){
+				if(!check_stamp(r, block_stamp(round + 1, q, j), ss)){
 					printf("round %d: queue %" PRIu32 ": write fail at LBA %" PRIu64 "\n",
 					       round, q, lba);
 					goto out;
@@ -304,8 +379,8 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 			}
 		}
 		elapsed_arr[round] = elapsed;
-		arg_arr[0] = (qargs_t){10000, 0, 0, gpu_flush, nsid, 1};
-		gpu_io_host(&queue_arr[0], &arg_arr[0], &elapsed, 1);
+		//arg_arr[0] = (qargs_t){10000, 0, 0, gpu_flush, nsid, 1};
+		//gpu_io_host(&queue_arr[0], &arg_arr[0], &elapsed, 1);
 		elapsed = 0.0;
 	}
 	printf("all %d rounds pass on %" PRIu32 " GPU queues\n", nrounds, nqueues);

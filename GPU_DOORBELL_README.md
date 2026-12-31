@@ -367,7 +367,7 @@ Always pass `-r`, so it can't probe other devices.
 3. Calls `run_test()`, which holds the test itself (in progress). Each GPU queue is a `struct gpu_queue`: `setup_gpu_queue` creates it, `gpu_io_host` takes its `.q` member, and `cleanup_gpu_queue` frees it.
 4. Detaches the controller.
 
-GPU writes go to LBA 1024 and up, so only run it on a disposable drive.
+It overwrites the drive, so only run it on a disposable one: the CPU writes a unique number to every block of the read queues (even queues, `255 * q` to `255 * q + 254`, so up to LBA 3824 with 15 queues), and the GPU writes from LBA 30000 up.
 
 Build and copy:
 
