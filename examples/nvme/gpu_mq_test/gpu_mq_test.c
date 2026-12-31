@@ -172,15 +172,15 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 	struct gpu_qpair *queue_arr = NULL;
 	uint32_t nqueues;
 	uint32_t nsid = spdk_nvme_ns_get_id(ns);
-	uint32_t batchsize = 8;
+	uint32_t batchsize = 64;
 	uint64_t want = (uint64_t)batchsize*0x1000;
 	gpu_queue_t gq[MAX_GPU_QUEUES] = {};
 	struct spdk_nvme_qpair *cpu_qp = NULL;
 	qargs_t *arg_arr = NULL;
-	uint64_t write_lba = 1024;
+	uint64_t write_lba = 30000;
 	uint32_t ss = spdk_nvme_ns_get_sector_size(ns);
 	char *ref_buff = NULL, *readback = NULL;
-	int nrounds = 100;
+	int nrounds = 1000;
 	double elapsed = 0.0;
 	double *elapsed_arr = NULL;
 
@@ -204,7 +204,7 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 			goto out;
 		}
 
-		gq[q].is_write = q % 2 == 1;
+		gq[q].is_write = q%2==1;
 		gq[q].lba = (gq[q].is_write ? write_lba : 0) + (uint64_t)q*batchsize;
 
 		gq[q].buf = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
@@ -304,6 +304,8 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 			}
 		}
 		elapsed_arr[round] = elapsed;
+		arg_arr[0] = (qargs_t){10000, 0, 0, gpu_flush, nsid, 1};
+		gpu_io_host(&queue_arr[0], &arg_arr[0], &elapsed, 1);
 		elapsed = 0.0;
 	}
 	printf("all %d rounds pass on %" PRIu32 " GPU queues\n", nrounds, nqueues);
@@ -319,6 +321,8 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 	printf("batch cnt = %d, fastest = %.2lf microsec, median = %.2lf microsec, 99th%% = %.2lf microsec, median/IO = %.2lf microsec\n",
 	       cnt, min, median, p99, median / (batchsize*nqueues));
 
+	
+	
 	out:
 	for(uint32_t q = 0; q < MAX_GPU_QUEUES; q++){
 		cleanup_gpu_queue(&gq[q]);

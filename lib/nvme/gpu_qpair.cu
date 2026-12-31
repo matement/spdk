@@ -121,6 +121,14 @@ __global__ void gpu_complete_batch(struct gpu_qpair q, uint16_t cid, uint32_t n,
 }
 
 /*
+__device__ uint64_t gpu_now(){
+	uint64_t t;
+	asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+	return t;
+}
+*/
+
+/*
  * GPU kernel (batchsize threads, single block): thread i submits command i at
  * sq_tail+i, with cid/prp1/lba offset by i. Only the last thread rings the
  * SQ tail doorbell, once for the whole batch.
