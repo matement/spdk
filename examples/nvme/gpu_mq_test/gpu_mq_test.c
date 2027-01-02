@@ -252,7 +252,7 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 			goto out;
 		}
 
-		gq[q].is_write = true;
+		gq[q].is_write = q%2 == 0;
 		gq[q].lba = (gq[q].is_write ? write_lba : 0) + (uint64_t)q*batchsize;
 
 		gq[q].buf = spdk_zmalloc(want, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
@@ -379,8 +379,6 @@ run_test(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 			}
 		}
 		elapsed_arr[round] = elapsed;
-		//arg_arr[0] = (qargs_t){10000, 0, 0, gpu_flush, nsid, 1};
-		//gpu_io_host(&queue_arr[0], &arg_arr[0], &elapsed, 1);
 		elapsed = 0.0;
 	}
 	printf("all %d rounds pass on %" PRIu32 " GPU queues\n", nrounds, nqueues);
